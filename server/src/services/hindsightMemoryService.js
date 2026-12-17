@@ -14,24 +14,93 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import { HindsightClient } from '@vectorize-io/hindsight-client';
-import { initialEvents } from '../data/competitorsData.js';
 import { logger } from '../utils/logger.js';
+import { isValidHttpUrl, isValidIsoDate } from '../utils/validation.js';
 
 let cachedClient = null;
+let cachedClientKey = '';
+const localSessionStore = [];
+const HINDSIGHT_HEALTH_TIMEOUT_MS = 5000;
+
+function getHindsightTimeoutMs() {
+  const n = Number.parseInt(String(process.env.HINDSIGHT_TIMEOUT_MS || ''), 10);
+  if (!Number.isFinite(n)) return 8000;
+  return Math.min(Math.max(n, 500), 30_000);
+}
+
+async function withHindsightTimeout(promise, timeoutMs = getHindsightTimeoutMs(), label = 'Hindsight request') {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`${label} timed out after ${timeoutMs}ms.`);
+          err.code = 'HINDSIGHT_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function sanitizeHindsightError(err) {
+  return String(err?.message || 'Hindsight connection failed.')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/\b(hsk_[A-Za-z0-9_-]{8,})\b/gi, '[REDACTED_KEY]')
+    .slice(0, 300);
+}
+
+const PLACEHOLDER_HINDSIGHT_KEYS = new Set([
+  '',
+  'your_hindsight_api_key_here',
+  'PASTE_YOUR_HINDSIGHT_KEY_HERE'
+]);
+
+/**
+ * Checks whether a non-placeholder HINDSIGHT_API_KEY is configured.
+ */
+export function isHindsightConfigured() {
+  const apiKey = (process.env.HINDSIGHT_API_KEY || '').trim();
+  return Boolean(apiKey && !PLACEHOLDER_HINDSIGHT_KEYS.has(apiKey));
+}
+
+/**
+ * Clears ephemeral local session memory (primarily for automated tests).
+ */
+export function clearLocalMemoryStore() {
+  localSessionStore.length = 0;
+}
+
+function toSafeIsoTimestamp(dateStr) {
+  if (isValidIsoDate(dateStr)) {
+    return new Date(`${dateStr}T00:00:00.000Z`).toISOString();
+  }
+  const parsed = new Date(dateStr);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return new Date().toISOString();
+}
 
 /**
  * Returns instantiated HindsightClient ensuring process.env is fully populated
  */
 export function getHindsightClient() {
-  const apiKey = process.env.HINDSIGHT_API_KEY || '';
-  const baseUrl = process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.vectorize.io';
+  const apiKey = (process.env.HINDSIGHT_API_KEY || '').trim();
+  const baseUrl = (process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.vectorize.io').trim();
+  const cacheKey = `${apiKey}|${baseUrl}`;
 
-  if (!cachedClient) {
-    logger.info(`Initializing Hindsight Cloud Client (BaseURL: "${baseUrl}", Key configured: ${Boolean(apiKey)})`);
+  if (!cachedClient || cachedClientKey !== cacheKey) {
+    logger.info(`Initializing Hindsight Cloud Client (BaseURL: "${baseUrl}", Key configured: ${isHindsightConfigured()})`);
     cachedClient = new HindsightClient({
       apiKey,
       baseUrl
     });
+    cachedClientKey = cacheKey;
   }
 
   return cachedClient;
@@ -149,10 +218,22 @@ function areMemoriesDuplicate(memA, memB) {
   return jaccard >= 0.40;
 }
 
+function evidenceRank(mem) {
+  if (mem?.evidenceQuality === 'full_page') return 2;
+  if (mem?.evidenceQuality === 'snippet_only') return 1;
+  return 1;
+}
+
 /**
- * Selects the canonical memory from two duplicate memories
+ * Selects the canonical memory from two duplicate memories, never overwriting stronger evidence with weaker evidence.
  */
 function pickCanonicalMemory(memA, memB) {
+  const rankA = evidenceRank(memA);
+  const rankB = evidenceRank(memB);
+  if (rankA !== rankB) {
+    return rankA > rankB ? memA : memB;
+  }
+
   const isEvtA = memA.id && memA.id.startsWith('evt-');
   const isEvtB = memB.id && memB.id.startsWith('evt-');
   
@@ -165,9 +246,11 @@ function pickCanonicalMemory(memA, memB) {
   }
 
   if (memA.date !== memB.date) {
-    if (memA.date !== '2026-09-29' && memB.date === '2026-09-29') return memA;
-    if (memB.date !== '2026-09-29' && memA.date === '2026-09-29') return memB;
-    return new Date(memA.date).getTime() < new Date(memB.date).getTime() ? memA : memB;
+    const timeA = new Date(memA.date).getTime();
+    const timeB = new Date(memB.date).getTime();
+    if (!Number.isNaN(timeA) && !Number.isNaN(timeB)) {
+      return timeA < timeB ? memA : memB;
+    }
   }
 
   const scoreA = memA.relevanceScore ?? memA.hindsightVectorSimilarity ?? 0;
@@ -224,93 +307,56 @@ export function deduplicateSemanticMemories(memories = []) {
   return result;
 }
 
-let isSeeded = false;
-
-/**
- * Safe initialization/seed mechanism that populates Hindsight Cloud on first start
- * and skips re-seeding if memories already exist in the bank.
- */
-async function seedInitialEventsIfNeeded() {
-  if (isSeeded) return;
-  const bankId = getBankId();
-  const client = getHindsightClient();
-
-  try {
-    const existing = await client.listMemories(bankId, { limit: 1 });
-    if (existing && Array.isArray(existing.data) && existing.data.length > 0) {
-      logger.info(`[Hindsight Cloud] Memory Bank '${bankId}' already seeded (${existing.data.length}+ nodes present). Skipping re-seed.`);
-      isSeeded = true;
-      return;
-    }
-
-    logger.info(`[Hindsight Cloud] Bank '${bankId}' is unseeded. Seeding ${initialEvents.length} initial events into Hindsight Cloud...`);
-
-    for (const evt of initialEvents) {
-      const compId = evt.competitorId || (evt.competitor ? evt.competitor.toLowerCase().replace(/\s+/g, '-') : 'general');
-      const compName = evt.competitorName || evt.competitor || compId;
-
-      const retainContent = `[COMPETITOR EVENT]
-Date: ${evt.date}
-Competitor: ${compName} (${compId})
-Title: ${evt.title}
-Category: ${evt.category}
-Severity: ${evt.severity || 'HIGH'} | Impact Score: ${evt.impactScore || 80}/100
-Summary: ${evt.description || evt.summary}
-Source: ${evt.source || evt.sourceUrl || 'https://compintel.ai/signal'}`;
-
-      const metadata = sanitizeMetadata({
-        eventId: evt.id,
-        competitorId: compId,
-        competitorName: compName,
-        title: evt.title,
-        summary: evt.description || evt.summary,
-        category: evt.category,
-        severity: evt.severity || 'HIGH',
-        impactScore: String(evt.impactScore || 80),
-        date: evt.date,
-        sourceUrl: evt.source || evt.sourceUrl || 'https://compintel.ai/signal',
-        tags: Array.isArray(evt.tags) ? evt.tags.join(', ') : String(evt.tags || '')
-      });
-
-      await client.retain(bankId, retainContent, {
-        timestamp: new Date(evt.date).toISOString(),
-        metadata,
-        tags: [compId, (evt.category || 'General').toLowerCase()]
-      });
-    }
-
-    logger.info(`[Hindsight Cloud] Successfully seeded ${initialEvents.length} events into bank '${bankId}'.`);
-    isSeeded = true;
-  } catch (err) {
-    logger.error(`[Hindsight Cloud] Seeding failed for bank '${bankId}':`, err);
-    throw err; // Report real error without silent fallback
-  }
-}
+// Production startup must never automatically seed fabricated competitor intelligence.
+// Explicit development seeding lives in server/prisma/seed.js.
 
 /**
  * Health check performing a real Hindsight API operation
  */
 export async function getHindsightHealth() {
   const bankId = getBankId();
-  const baseUrl = process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.vectorize.io';
+  const baseUrl = (process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.vectorize.io').trim();
+
+  if (!isHindsightConfigured()) {
+    return {
+      status: 'unconfigured',
+      mode: 'local-session',
+      bankId,
+      baseUrl,
+      message: 'HINDSIGHT_API_KEY is not configured; using ephemeral local session store.',
+      timestamp: new Date().toISOString()
+    };
+  }
+
   const client = getHindsightClient();
 
   try {
-    const config = await client.getBankConfig(bankId);
+    let timer;
+    const config = await Promise.race([
+      client.getBankConfig(bankId),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Hindsight health check timed out.')), HINDSIGHT_HEALTH_TIMEOUT_MS);
+      })
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
     return {
       status: 'connected',
+      mode: 'hindsight-cloud',
       bankId,
       baseUrl,
       config,
       timestamp: new Date().toISOString()
     };
   } catch (err) {
-    logger.error(`Hindsight Health Check failed for bank '${bankId}':`, err);
+    const safeError = sanitizeHindsightError(err);
+    logger.error(`Hindsight Health Check failed for bank '${bankId}':`, { error: safeError });
     return {
       status: 'error',
+      mode: 'hindsight-cloud',
       bankId,
       baseUrl,
-      error: err.message,
+      error: process.env.NODE_ENV === 'production' ? 'Hindsight service unreachable or authentication failed.' : safeError,
       timestamp: new Date().toISOString()
     };
   }
@@ -318,36 +364,88 @@ export async function getHindsightHealth() {
 
 class HindsightMemoryService {
   /**
-   * Insert a new competitor event into long-term Hindsight Cloud Memory using retain()
+   * Insert a new competitor event into long-term Hindsight Cloud Memory using retain(),
+   * or into the ephemeral local session store when Hindsight Cloud is unconfigured.
    */
   async storeEvent(eventData) {
-    await seedInitialEventsIfNeeded();
-
-    const bankId = getBankId();
-    const client = getHindsightClient();
-
-    const eventId = eventData.id || `evt-${Date.now()}`;
-    const competitorId = eventData.competitorId || (eventData.competitor ? eventData.competitor.toLowerCase().replace(/\s+/g, '-') : 'general');
+    const eventId = eventData.id || `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const competitorId = (eventData.competitorId || (eventData.competitor ? eventData.competitor.toLowerCase().replace(/\s+/g, '-') : 'general')).toLowerCase();
     const competitorName = eventData.competitorName || eventData.competitor || competitorId;
     const title = eventData.title || 'Untitled Event';
     const summary = eventData.summary || eventData.description || '';
     const category = eventData.category || 'General';
     const severity = eventData.severity || 'MEDIUM';
-    const impactScore = eventData.impactScore || 75;
-    const date = eventData.date || new Date().toISOString().split('T')[0];
-    const strategicShift = eventData.strategicShift || 'Not specified';
+    const impactScore = Number.isFinite(Number(eventData.impactScore)) ? Number(eventData.impactScore) : 75;
+    const date = isValidIsoDate(eventData.date)
+      ? eventData.date
+      : (isValidIsoDate(eventData.eventDate)
+          ? eventData.eventDate
+          : (isValidIsoDate(eventData.publicationDate) ? eventData.publicationDate : null));
+    const eventDate = isValidIsoDate(eventData.eventDate) ? eventData.eventDate : null;
+    const publicationDate = isValidIsoDate(eventData.publicationDate) ? eventData.publicationDate : null;
+    const strategicShift = eventData.strategicShift || eventData.strategicImplications || '';
+    const strategicImplications = eventData.strategicImplications || strategicShift || '';
+    const sourceTitle = typeof eventData.sourceTitle === 'string' ? eventData.sourceTitle.trim() : null;
+    const evidenceExcerpt = typeof eventData.evidenceExcerpt === 'string' ? eventData.evidenceExcerpt.trim() : null;
+    const evidenceQuality = eventData.evidenceQuality || null;
+    const extractionStatus = eventData.extractionStatus || null;
     const tagsArr = Array.isArray(eventData.tags) ? eventData.tags : [category, competitorId];
-    const sourceUrl = eventData.sourceUrl || eventData.source || 'https://compintel.ai/signal';
+    const rawSource = eventData.sourceUrl || eventData.source || '';
+    const sourceUrl = isValidHttpUrl(rawSource) ? rawSource.trim() : null;
+
+    const normalizedEvent = {
+      id: eventId,
+      competitorId,
+      competitorName,
+      competitor: competitorName,
+      title,
+      summary,
+      description: summary,
+      category,
+      severity,
+      impactScore,
+      date,
+      eventDate,
+      publicationDate,
+      strategicShift,
+      strategicImplications,
+      tags: tagsArr,
+      sourceUrl,
+      source: sourceUrl,
+      sourceTitle,
+      evidenceExcerpt,
+      evidenceQuality,
+      extractionStatus,
+      hindsightVectorSimilarity: null,
+      aiAnalysisNote: eventData.aiAnalysisNote || null
+    };
+
+    if (!isHindsightConfigured()) {
+      logger.warn('[Hindsight] HINDSIGHT_API_KEY not configured. Storing event in ephemeral local session memory.');
+      const entry = {
+        ...normalizedEvent,
+        storageMode: 'local-session'
+      };
+      // If replacing an existing weaker event by ID, upgrade in place; otherwise prepend
+      const existingIdx = eventData.id ? localSessionStore.findIndex((e) => e.id === eventData.id) : -1;
+      if (existingIdx >= 0) {
+        localSessionStore[existingIdx] = entry;
+      } else {
+        localSessionStore.unshift(entry);
+      }
+      return entry;
+    }
+
+    const bankId = getBankId();
+    const client = getHindsightClient();
 
     const retainContent = `[COMPETITOR EVENT]
-Date: ${date}
+Date: ${date || 'Unspecified'}
 Competitor: ${competitorName} (${competitorId})
 Title: ${title}
 Category: ${category}
 Severity: ${severity} | Impact Score: ${impactScore}/100
-Summary: ${summary}
-Strategic Shift: ${strategicShift}
-Source: ${sourceUrl}`;
+Summary: ${summary}${strategicImplications ? `\nStrategic Implications: ${strategicImplications}` : ''}${evidenceExcerpt ? `\nEvidence Excerpt: ${evidenceExcerpt}` : ''}${sourceUrl ? `\nSource: ${sourceUrl}` : ''}`;
 
     // Sanitize metadata so every value is strictly a string primitive
     const metadata = sanitizeMetadata({
@@ -359,51 +457,93 @@ Source: ${sourceUrl}`;
       category,
       severity,
       impactScore: String(impactScore),
-      date,
+      date: date || '',
+      eventDate: eventDate || '',
+      publicationDate: publicationDate || '',
       strategicShift,
-      sourceUrl,
+      strategicImplications,
+      sourceUrl: sourceUrl || '',
+      sourceTitle: sourceTitle || '',
+      evidenceExcerpt: evidenceExcerpt || '',
+      evidenceQuality: evidenceQuality || '',
+      extractionStatus: extractionStatus || '',
       tags: tagsArr.join(', ')
     });
 
     logger.info(`[Hindsight Cloud] Executing retain() for event: "${title}" into bank "${bankId}"`);
 
-    const retainResult = await client.retain(bankId, retainContent, {
-      timestamp: new Date(date).toISOString(),
-      metadata,
-      tags: [competitorId, category.toLowerCase(), severity.toLowerCase()]
-    });
+    const retainResult = await withHindsightTimeout(
+      client.retain(bankId, retainContent, {
+        timestamp: toSafeIsoTimestamp(date),
+        metadata,
+        tags: [competitorId, category.toLowerCase(), severity.toLowerCase()]
+      }),
+      getHindsightTimeoutMs(),
+      'Hindsight retain()'
+    );
 
     logger.info(`[Hindsight Cloud] Event retained successfully into bank "${bankId}".`);
 
     return {
-      id: eventId,
-      competitorId,
-      competitorName,
-      title,
-      summary,
-      description: summary,
-      category,
-      severity,
-      impactScore: Number(impactScore),
-      date,
-      strategicShift,
-      tags: tagsArr,
-      sourceUrl,
-      source: sourceUrl,
-      hindsightVectorSimilarity: 0.95,
-      aiAnalysisNote: eventData.aiAnalysisNote || "Retained in Hindsight Cloud Vector Store",
+      ...normalizedEvent,
+      storageMode: 'hindsight-cloud',
+      aiAnalysisNote: eventData.aiAnalysisNote || 'Retained in Hindsight Cloud Vector Store',
       retainResult
     };
   }
 
   /**
-   * Retrieve memory nodes from Hindsight Cloud Memory using recall()
+   * Synchronize a canonical PostgreSQL event into Hindsight Cloud when configured.
+   * Non-blocking helper: returns null if Hindsight is unconfigured.
    */
-  async queryMemory({ query = "", competitorId = null, category = null, limit = 20 } = {}) {
+  async syncEventToHindsight(eventData) {
+    if (!isHindsightConfigured()) return null;
+    const retained = await this.storeEvent(eventData);
+    return {
+      id: retained?.retainResult?.id || retained?.id || eventData.id,
+      synced: true
+    };
+  }
+
+  /**
+   * Retrieve memory nodes from Hindsight Cloud Memory using recall(),
+   * or filter ephemeral local session store when Hindsight Cloud is unconfigured.
+   */
+  async queryMemory({ query = '', competitorId = null, category = null, limit = 20 } = {}) {
+    const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(Number(limit), 200) : 20;
+
+    if (!isHindsightConfigured()) {
+      let results = [...localSessionStore];
+
+      if (competitorId) {
+        const compLower = competitorId.toLowerCase();
+        results = results.filter(
+          (e) => e.competitorId?.toLowerCase() === compLower || e.competitorName?.toLowerCase() === compLower
+        );
+      }
+
+      if (category) {
+        const catLower = category.toLowerCase();
+        results = results.filter((e) => e.category?.toLowerCase() === catLower);
+      }
+
+      if (query && query.trim()) {
+        const qLower = query.trim().toLowerCase();
+        const tokens = qLower.split(/\s+/).filter((t) => t.length >= 2);
+        results = results.filter((e) => {
+          const haystack = `${e.title || ''} ${e.summary || ''} ${e.category || ''} ${e.competitorName || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
+          return haystack.includes(qLower) || (tokens.length > 0 && tokens.some((t) => haystack.includes(t)));
+        });
+      }
+
+      results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      return results.slice(0, safeLimit);
+    }
+
     const bankId = getBankId();
     const client = getHindsightClient();
 
-    const searchQuery = query || (competitorId ? `competitor ${competitorId}` : "competitor events pricing strategy product");
+    const searchQuery = query || (competitorId ? `competitor ${competitorId}` : 'competitor events pricing strategy product');
 
     const recallOptions = {
       budget: 'mid'
@@ -416,23 +556,33 @@ Source: ${sourceUrl}`;
     logger.info(`[Hindsight Cloud] Executing recall() for query="${searchQuery}", competitorId="${competitorId}", bank="${bankId}", options=${JSON.stringify(recallOptions)}`);
 
     try {
-      const recallResponse = await client.recall(bankId, searchQuery, recallOptions);
+      const recallResponse = await withHindsightTimeout(
+        client.recall(bankId, searchQuery, recallOptions),
+        getHindsightTimeoutMs(),
+        'Hindsight recall()'
+      );
 
       logger.info(`[Hindsight Cloud] recallResponse received for bank "${bankId}". Keys: ${Object.keys(recallResponse || {}).join(', ')}`);
 
-      const recallItems = recallResponse?.results || recallResponse?.memories || recallResponse?.data || [];
+      const recallItemsRaw = recallResponse?.results || recallResponse?.memories || recallResponse?.data || [];
+      const recallItems = Array.isArray(recallItemsRaw) ? recallItemsRaw : [];
       logger.info(`[Hindsight Cloud] recall() returned ${recallItems.length} raw memory node(s).`);
 
       let results = recallItems.map((mem, idx) => {
         const meta = mem.metadata || {};
         const textContent = mem.text || mem.content || '';
         const tagsStr = meta.tags || '';
-        const parsedTags = typeof tagsStr === 'string' 
-          ? tagsStr.split(', ').map(t => t.trim()).filter(Boolean)
+        const parsedTags = typeof tagsStr === 'string'
+          ? tagsStr.split(', ').map((t) => t.trim()).filter(Boolean)
           : (Array.isArray(tagsStr) ? tagsStr : []);
 
-        const rawScore = mem.scores?.final ?? mem.scores?.semantic ?? mem.score ?? 0.9;
-        const scoreVal = typeof rawScore === 'number' ? rawScore : 0.9;
+        const rawScore = mem.scores?.final ?? mem.scores?.semantic ?? mem.score ?? null;
+        const scoreVal = typeof rawScore === 'number' && Number.isFinite(rawScore)
+          ? Number(rawScore.toFixed(2))
+          : null;
+
+        const rawSource = meta.sourceUrl || meta.source || '';
+        const safeSource = isValidHttpUrl(rawSource) ? rawSource : null;
 
         return {
           id: meta.eventId || mem.id || `recalled-${idx}`,
@@ -444,26 +594,45 @@ Source: ${sourceUrl}`;
           description: meta.summary || textContent || '',
           category: meta.category || 'General',
           severity: meta.severity || 'MEDIUM',
-          impactScore: Number(meta.impactScore || 75),
-          date: meta.date || new Date().toISOString().split('T')[0],
-          strategicShift: meta.strategicShift || 'Recalled via Hindsight Vector Recall',
+          impactScore: Number.isFinite(Number(meta.impactScore)) ? Number(meta.impactScore) : null,
+          date: isValidIsoDate(meta.date) ? meta.date : null,
+          eventDate: isValidIsoDate(meta.eventDate) ? meta.eventDate : null,
+          publicationDate: isValidIsoDate(meta.publicationDate) ? meta.publicationDate : null,
+          strategicShift: meta.strategicShift || '',
+          strategicImplications: meta.strategicImplications || meta.strategicShift || '',
           tags: parsedTags,
-          sourceUrl: meta.sourceUrl || meta.source || 'https://compintel.ai/signal',
-          source: meta.sourceUrl || meta.source || 'https://compintel.ai/signal',
-          relevanceScore: Number(scoreVal.toFixed(2)),
-          hindsightVectorSimilarity: Number(scoreVal.toFixed(2))
+          sourceUrl: safeSource,
+          source: safeSource,
+          sourceTitle: meta.sourceTitle || null,
+          evidenceExcerpt: meta.evidenceExcerpt || null,
+          evidenceQuality: meta.evidenceQuality || null,
+          extractionStatus: meta.extractionStatus || null,
+          storageMode: 'hindsight-cloud',
+          relevanceScore: scoreVal,
+          hindsightVectorSimilarity: scoreVal
         };
       });
 
       if (category) {
-        results = results.filter(e => e.category.toLowerCase() === category.toLowerCase());
+        results = results.filter((e) => e.category.toLowerCase() === category.toLowerCase());
+      }
+
+      if (query && query.trim()) {
+        const qLower = query.trim().toLowerCase();
+        const textFiltered = results.filter((e) => {
+          const haystack = `${e.title || ''} ${e.summary || ''} ${e.category || ''} ${e.competitorName || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
+          return haystack.includes(qLower);
+        });
+        if (textFiltered.length > 0) {
+          results = textFiltered;
+        }
       }
 
       // Perform semantic deduplication and select canonical events
       const deduplicatedResults = deduplicateSemanticMemories(results);
 
-      logger.info(`[Hindsight Cloud] Returning ${deduplicatedResults.length} deduplicated canonical memory event(s) from ${results.length} raw recall item(s) (limit: ${limit}).`);
-      return deduplicatedResults.slice(0, limit);
+      logger.info(`[Hindsight Cloud] Returning ${deduplicatedResults.length} deduplicated canonical memory event(s) from ${results.length} raw recall item(s) (limit: ${safeLimit}).`);
+      return deduplicatedResults.slice(0, safeLimit);
     } catch (err) {
       logger.error(`[Hindsight Cloud] recall() failed on bank "${bankId}":`, err);
       throw err;
@@ -473,12 +642,33 @@ Source: ${sourceUrl}`;
   /**
    * Diagnostic method for safe Hindsight Cloud memory inspection
    */
-  async debugMemory(testQuery = "NovaStack enterprise FedRAMP security") {
+  async debugMemory(testQuery = 'NovaStack enterprise FedRAMP security') {
     const bankId = getBankId();
+
+    if (!isHindsightConfigured()) {
+      return {
+        bankId,
+        mode: 'local-session',
+        testQuery,
+        listMemoriesCount: localSessionStore.length,
+        memories: localSessionStore.slice(0, 20).map((m) => ({
+          id: m.id,
+          title: m.title,
+          competitorId: m.competitorId
+        })),
+        recallResultCount: 0,
+        recalledSample: []
+      };
+    }
+
     const client = getHindsightClient();
 
     try {
-      const listRes = await client.listMemories(bankId, { limit: 20 });
+      const listRes = await withHindsightTimeout(
+        client.listMemories(bankId, { limit: 20 }),
+        getHindsightTimeoutMs(),
+        'Hindsight listMemories()'
+      );
       const rawMemories = listRes?.data || [];
       const memorySummaries = rawMemories.map(m => ({
         id: m.id,
@@ -487,7 +677,11 @@ Source: ${sourceUrl}`;
       }));
 
       const recallOptions = { budget: 'mid' };
-      const recallRaw = await client.recall(bankId, testQuery, recallOptions);
+      const recallRaw = await withHindsightTimeout(
+        client.recall(bankId, testQuery, recallOptions),
+        getHindsightTimeoutMs(),
+        'Hindsight recall()'
+      );
       const recallItems = recallRaw?.results || recallRaw?.memories || recallRaw?.data || [];
 
       logger.info(`[Hindsight Debug] Bank: ${bankId}`);
@@ -530,22 +724,26 @@ Source: ${sourceUrl}`;
    */
   async getStrategicTrajectory(competitorId) {
     const events = await this.getCompetitorMemory(competitorId);
-    if (!events || !events.length) {
+    if (!Array.isArray(events) || !events.length) {
       return {
         totalMemoryNodes: 0,
         averageImpact: 0,
-        primaryStrategicPillar: "N/A",
+        primaryStrategicPillar: null,
         topCategories: [],
-        recentVelocity: "No cloud memories indexed",
+        recentVelocity: 'No intelligence data available yet',
         memoryTimeline: []
       };
     }
 
     const categories = {};
     let totalImpact = 0;
-    events.forEach(e => {
+    let impactCount = 0;
+    events.forEach((e) => {
       categories[e.category] = (categories[e.category] || 0) + 1;
-      totalImpact += (e.impactScore || 70);
+      if (typeof e.impactScore === 'number' && Number.isFinite(e.impactScore)) {
+        totalImpact += e.impactScore;
+        impactCount += 1;
+      }
     });
 
     const sortedCategories = Object.entries(categories)
@@ -554,51 +752,69 @@ Source: ${sourceUrl}`;
 
     return {
       totalMemoryNodes: events.length,
-      averageImpact: Math.round(totalImpact / events.length),
-      primaryStrategicPillar: sortedCategories[0]?.category || "General",
+      averageImpact: impactCount > 0 ? Math.round(totalImpact / impactCount) : 0,
+      primaryStrategicPillar: sortedCategories[0]?.category || null,
       topCategories: sortedCategories,
-      recentVelocity: events.length > 3 ? "High Cloud Velocity" : "Moderate",
+      recentVelocity: events.length > 3 ? 'High Activity' : 'Moderate',
       memoryTimeline: events
     };
   }
 
   /**
-   * List all stored memories from Hindsight Cloud
+   * List all stored memories from Hindsight Cloud (or ephemeral local store if unconfigured)
    */
   async getAllEvents() {
-    await seedInitialEventsIfNeeded();
+    if (!isHindsightConfigured()) {
+      return [...localSessionStore].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    }
 
     const bankId = getBankId();
     const client = getHindsightClient();
 
     try {
-      const memories = await client.listMemories(bankId, { limit: 100 });
+      const memories = await withHindsightTimeout(
+        client.listMemories(bankId, { limit: 100 }),
+        getHindsightTimeoutMs(),
+        'Hindsight listMemories()'
+      );
       if (memories && Array.isArray(memories.data)) {
-        return memories.data.map(m => {
+        const mapped = memories.data.map((m) => {
           const meta = m.metadata || {};
           const tagsStr = meta.tags || '';
-          const parsedTags = typeof tagsStr === 'string' 
-            ? tagsStr.split(', ').map(t => t.trim()).filter(Boolean)
+          const parsedTags = typeof tagsStr === 'string'
+            ? tagsStr.split(', ').map((t) => t.trim()).filter(Boolean)
             : (Array.isArray(tagsStr) ? tagsStr : []);
+
+          const rawSource = meta.sourceUrl || meta.source || '';
+          const safeSource = isValidHttpUrl(rawSource) ? rawSource : null;
 
           return {
             id: meta.eventId || m.id,
             competitorId: meta.competitorId || 'general',
             competitorName: meta.competitorName || meta.competitor || 'Competitor',
             competitor: meta.competitorName || meta.competitor || 'Competitor',
-            title: meta.title || m.content?.slice(0, 60),
-            summary: meta.summary || m.content,
-            description: meta.summary || m.content,
+            title: meta.title || m.content?.slice(0, 60) || 'Memory Node',
+            summary: meta.summary || m.content || '',
+            description: meta.summary || m.content || '',
             category: meta.category || 'General',
             severity: meta.severity || 'MEDIUM',
-            impactScore: Number(meta.impactScore || 75),
-            date: meta.date || new Date().toISOString().split('T')[0],
-            strategicShift: meta.strategicShift || 'Hindsight Memory Node',
+            impactScore: Number.isFinite(Number(meta.impactScore)) ? Number(meta.impactScore) : null,
+            date: isValidIsoDate(meta.date) ? meta.date : null,
+            eventDate: isValidIsoDate(meta.eventDate) ? meta.eventDate : null,
+            publicationDate: isValidIsoDate(meta.publicationDate) ? meta.publicationDate : null,
+            strategicShift: meta.strategicShift || '',
+            strategicImplications: meta.strategicImplications || meta.strategicShift || '',
             tags: parsedTags,
-            sourceUrl: meta.sourceUrl || meta.source || 'https://compintel.ai/signal',
-            source: meta.sourceUrl || meta.source || 'https://compintel.ai/signal'
+            sourceUrl: safeSource,
+            source: safeSource,
+            sourceTitle: meta.sourceTitle || null,
+            evidenceExcerpt: meta.evidenceExcerpt || null,
+            evidenceQuality: meta.evidenceQuality || null,
+            extractionStatus: meta.extractionStatus || null,
+            storageMode: 'hindsight-cloud'
           };
         });
+        return deduplicateSemanticMemories(mapped);
       }
       return [];
     } catch (err) {

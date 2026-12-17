@@ -1,9 +1,10 @@
 import React from 'react';
-import { Tag, ExternalLink, BrainCircuit, Calendar, AlertTriangle, ShieldCheck, Zap } from 'lucide-react';
+import { ExternalLink, BrainCircuit, Calendar, Zap } from 'lucide-react';
+import { isValidHttpUrl } from '../services/api';
+import { EvidenceQualityBadge, SeverityBadge } from './EvidenceBadge';
 
 export default function EventCard({ event }) {
   const {
-    id,
     competitorName,
     title,
     category,
@@ -11,49 +12,46 @@ export default function EventCard({ event }) {
     impactScore,
     date,
     summary,
+    description,
     strategicShift,
     tags = [],
     sourceUrl,
+    source,
+    evidenceQuality,
     hindsightVectorSimilarity,
     aiAnalysisNote
   } = event;
 
-  const getSeverityBadge = (sev) => {
-    switch (sev?.toUpperCase()) {
-      case 'CRITICAL':
-        return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
-      case 'HIGH':
-        return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
-      case 'MEDIUM':
-        return 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40';
-      default:
-        return 'bg-slate-800 text-slate-300 border-slate-700';
-    }
-  };
+  const safeSourceUrl = [sourceUrl, source].find((url) => isValidHttpUrl(url)) || null;
+  const displaySummary = summary || description || '';
 
   return (
     <div className="glass-panel glass-panel-hover rounded-2xl p-5 border border-slate-800 relative group overflow-hidden">
       {/* Top Meta Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-bold text-sm text-brand-300 bg-brand-950/60 px-2.5 py-0.5 rounded-md border border-brand-800/50">
             {competitorName}
           </span>
           <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
             {category}
           </span>
-          <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${getSeverityBadge(severity)}`}>
-            {severity} ({impactScore}/100)
-          </span>
+          <SeverityBadge severity={severity} />
+          <EvidenceQualityBadge quality={evidenceQuality} />
+          {typeof impactScore === 'number' && (
+            <span className="text-[10px] font-mono text-slate-400">Impact: {impactScore}/100</span>
+          )}
         </div>
 
         <div className="flex items-center space-x-3 text-xs text-slate-400 font-mono">
-          <span className="flex items-center space-x-1">
-            <Calendar className="w-3.5 h-3.5 text-slate-500" />
-            <span>{date}</span>
-          </span>
+          {date && (
+            <span className="flex items-center space-x-1">
+              <Calendar className="w-3.5 h-3.5 text-slate-500" />
+              <span>{date}</span>
+            </span>
+          )}
 
-          {hindsightVectorSimilarity && (
+          {typeof hindsightVectorSimilarity === 'number' && (
             <span className="flex items-center space-x-1 px-2 py-0.5 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-800/60" title="Hindsight Long-Term Memory Semantic Similarity Score">
               <BrainCircuit className="w-3.5 h-3.5 text-brand-400" />
               <span>Sim: {(hindsightVectorSimilarity * 100).toFixed(0)}%</span>
@@ -69,7 +67,7 @@ export default function EventCard({ event }) {
 
       {/* Summary Content */}
       <p className="text-sm text-slate-300 leading-relaxed mb-3">
-        {summary}
+        {displaySummary}
       </p>
 
       {/* Strategic Shift Insight Box */}
@@ -88,7 +86,7 @@ export default function EventCard({ event }) {
       {aiAnalysisNote && (
         <div className="flex items-start space-x-2 text-xs text-indigo-300 bg-indigo-950/30 p-2.5 rounded-lg border border-indigo-900/40 mb-3">
           <Zap className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <span><strong>Agent Synthesis:</strong> {aiAnalysisNote}</span>
+          <span><strong>Agent Note:</strong> {aiAnalysisNote}</span>
         </div>
       )}
 
@@ -102,9 +100,9 @@ export default function EventCard({ event }) {
           ))}
         </div>
 
-        {sourceUrl && (
+        {safeSourceUrl && (
           <a
-            href={sourceUrl}
+            href={safeSourceUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="flex items-center space-x-1 text-xs text-slate-400 hover:text-brand-300 transition-colors"

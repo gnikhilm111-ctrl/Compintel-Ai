@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { ShieldAlert, ArrowUpRight, Cpu, Layers, Database, Activity, TrendingUp } from 'lucide-react';
+import { ShieldAlert, ArrowUpRight, Database, TrendingUp } from 'lucide-react';
 
 export default function CompetitorCard({ competitor }) {
   const {
@@ -14,7 +14,9 @@ export default function CompetitorCard({ competitor }) {
     techStack = [],
     metrics = {},
     memoryEventCount = 0,
-    recentShift
+    recentShift,
+    isDemo = false,
+    website
   } = competitor;
 
   const getThreatBadge = (level) => {
@@ -37,9 +39,16 @@ export default function CompetitorCard({ competitor }) {
         {/* Top Header Row */}
         <div className="flex items-start justify-between mb-4">
           <div>
-            <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700/60 inline-block mb-2">
-              {category}
-            </span>
+            <div className="flex items-center gap-1.5 mb-2 flex-wrap">
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700/60 inline-block">
+                {category}
+              </span>
+              {isDemo && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 uppercase tracking-wider">
+                  Demo
+                </span>
+              )}
+            </div>
             <h3 className="text-xl font-bold text-white group-hover:text-brand-300 transition-colors">
               {name}
             </h3>
@@ -58,29 +67,27 @@ export default function CompetitorCard({ competitor }) {
         {/* Metrics Grid */}
         <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-900/80 border border-slate-800 mb-4 text-xs">
           <div>
-            <span className="text-slate-500 block">Market Share</span>
-            <span className="font-semibold text-slate-200">{marketShare || 'N/A'}</span>
+            <span className="text-slate-500 block">Domain</span>
+            <span className="font-semibold text-slate-200 truncate block">{website ? website.replace(/^https?:\/\//, '') : 'Unspecified'}</span>
           </div>
           <div>
-            <span className="text-slate-500 block">Quarterly Growth</span>
-            <span className="font-semibold text-emerald-400 flex items-center gap-1">
-              <TrendingUp className="w-3 h-3 inline" />
-              {metrics.quarterlyGrowth || '+15%'}
+            <span className="text-slate-500 block">Market Share</span>
+            <span className="font-semibold text-slate-200 flex items-center gap-1">
+              <TrendingUp className="w-3 h-3 inline text-slate-400" />
+              {marketShare || metrics.quarterlyGrowth || 'Unreported'}
             </span>
           </div>
         </div>
 
         {/* Latest Strategic Shift Pill */}
-        {recentShift && (
-          <div className="mb-4">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Latest Strategic Memory Shift
-            </span>
-            <p className="text-xs text-slate-300 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 italic line-clamp-2">
-              "{recentShift}"
-            </p>
-          </div>
-        )}
+        <div className="mb-4">
+          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1">
+            Latest Strategic Memory Shift
+          </span>
+          <p className="text-xs text-slate-300 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 italic line-clamp-2">
+            {recentShift ? `"${recentShift}"` : 'No intelligence data available yet.'}
+          </p>
+        </div>
 
         {/* Tech Stack Chips */}
         <div className="mb-4">

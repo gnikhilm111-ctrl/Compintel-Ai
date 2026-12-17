@@ -1,32 +1,48 @@
-import React, { useEffect, useState } from 'react';
-import { 
-  Search, Calendar, Database, Plus, RefreshCw, 
-  Sparkles, DollarSign, Cpu, Wrench, UserPlus, Handshake, 
-  Megaphone, MessageSquare, Compass, ShieldAlert, CheckCircle2,
-  BrainCircuit, ExternalLink, X, ChevronRight, Filter
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Search, Calendar, Database, Plus, RefreshCw,
+  Sparkles, DollarSign, Cpu, Wrench, UserPlus, Handshake,
+  Megaphone, MessageSquare, Compass, ExternalLink, X, AlertCircle, KeyRound
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, isValidHttpUrl } from '../services/api';
 import NewEventModal from '../components/NewEventModal';
+import { EvidenceQualityBadge, SeverityBadge } from '../components/EvidenceBadge';
+
+function isNewlyDiscoveredHistorical(evt) {
+  const occurrence = evt.eventDate || evt.publicationDate;
+  if (!occurrence) return true;
+  if (!evt.detectedAt) return false;
+  const diffDays = (Date.parse(evt.detectedAt) - Date.parse(occurrence)) / 86_400_000;
+  return Number.isFinite(diffDays) && diffDays > 45;
+}
 
 export default function Timeline() {
   const [events, setEvents] = useState([]);
   const [competitors, setCompetitors] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
 
   // Filter States
   const [selectedCompetitor, setSelectedCompetitor] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
+  const [evidenceFilter, setEvidenceFilter] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [limit, setLimit] = useState(50);
 
   // AI Analysis State
   const [aiAnalysis, setAiAnalysis] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [showAnalysisPanel, setShowAnalysisPanel] = useState(false);
+  const [needsAdminSession, setNeedsAdminSession] = useState(false);
+  const [adminKeyInput, setAdminKeyInput] = useState('');
+  const [authError, setAuthError] = useState(null);
 
-  // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const activeRequestRef = useRef(null);
 
   const categories = [
     { name: 'Pricing', icon: DollarSign, color: 'text-emerald-400 bg-emerald-950/60 border-emerald-800' },
@@ -40,68 +56,123 @@ export default function Timeline() {
   ];
 
   const getCategoryMeta = (catName) => {
-    const found = categories.find(c => c.name.toLowerCase() === catName?.toLowerCase());
+    const found = categories.find((c) => c.name.toLowerCase() === catName?.toLowerCase());
     return found || { name: catName || 'General', icon: Compass, color: 'text-slate-300 bg-slate-900 border-slate-800' };
   };
 
-  const fetchTimelineData = async () => {
-    setLoading(true);
-    try {
-      const [eventsRes, compRes] = await Promise.all([
-        api.getEvents({
-          query: searchQuery,
-          competitorId: selectedCompetitor,
-          category: selectedCategory
-        }),
-        api.getCompetitors()
-      ]);
-
-      let resultEvents = eventsRes.data || [];
-
-      // Filter by start and end dates locally if specified
-      if (startDate) {
-        resultEvents = resultEvents.filter(e => new Date(e.date) >= new Date(startDate));
-      }
-      if (endDate) {
-        resultEvents = resultEvents.filter(e => new Date(e.date) <= new Date(endDate));
-      }
-
-      // Sort chronologically ascending for timeline flow
-      resultEvents.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      setEvents(resultEvents);
-      setCompetitors(compRes.data || []);
-    } catch (err) {
-      console.error('Failed to fetch timeline data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
   useEffect(() => {
-    fetchTimelineData();
-  }, [selectedCompetitor, selectedCategory, startDate, endDate]);
+    api.getCompetitors()
+      .then((res) => setCompetitors(Array.isArray(res?.data) ? res.data : []))
+      .catch((err) => console.error('Failed to load competitors:', err));
+  }, []);
+
+  const fetchTimelineData = useCallback(async (queryOverride = debouncedQuery) => {
+    if (activeRequestRef.current) {
+      activeRequestRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const eventsRes = await api.getEvents(
+        {
+          query: queryOverride,
+          competitorId: selectedCompetitor,
+          category: selectedCategory,
+          limit
+        },
+        { signal: controller.signal }
+      );
+
+      let resultEvents = Array.isArray(eventsRes?.data) ? eventsRes.data : [];
+
+      // Deduplicate defensively by canonical event ID
+      const uniqueMap = new Map();
+      for (const e of resultEvents) {
+        if (e?.id && !uniqueMap.has(e.id)) {
+          uniqueMap.set(e.id, e);
+        }
+      }
+      resultEvents = Array.from(uniqueMap.values());
+
+      if (evidenceFilter) {
+        resultEvents = resultEvents.filter((e) => {
+          const q = e.evidenceQuality || 'unverified';
+          return q === evidenceFilter;
+        });
+      }
+
+      if (startDate) {
+        const startMs = new Date(startDate).getTime();
+        resultEvents = resultEvents.filter((e) => e.date && new Date(e.date).getTime() >= startMs);
+      }
+      if (endDate) {
+        const endMs = new Date(endDate).getTime();
+        resultEvents = resultEvents.filter((e) => e.date && new Date(e.date).getTime() <= endMs);
+      }
+
+      resultEvents.sort((a, b) => new Date(b.date || b.detectedAt || 0).getTime() - new Date(a.date || a.detectedAt || 0).getTime());
+
+      if (!controller.signal.aborted) {
+        setEvents(resultEvents);
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      console.error('Failed to fetch timeline data:', err);
+      setError(err.message || 'Failed to load timeline events from the backend.');
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [debouncedQuery, selectedCompetitor, selectedCategory, evidenceFilter, startDate, endDate, limit]);
+
+  useEffect(() => {
+    fetchTimelineData(debouncedQuery);
+    return () => {
+      if (activeRequestRef.current) {
+        activeRequestRef.current.abort();
+      }
+    };
+  }, [fetchTimelineData, debouncedQuery]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
-    fetchTimelineData();
+    const trimmed = searchQuery.trim();
+    if (trimmed !== debouncedQuery) {
+      setDebouncedQuery(trimmed);
+    } else {
+      fetchTimelineData(trimmed);
+    }
   };
 
-  // Trigger AI Analysis for selected competitor and time range
   const handleRunAIAnalysis = async () => {
     setAnalyzing(true);
     setShowAnalysisPanel(true);
+    setAuthError(null);
     try {
-      const targetCompName = competitors.find(c => c.id === selectedCompetitor)?.name || selectedCompetitor || 'all competitors';
-      const dateRangeStr = startDate || endDate ? `between ${startDate || 'earliest'} and ${endDate || 'latest'}` : 'over the 9-month timeframe';
+      await api.getAuthSession().catch(() => {});
+      const targetCompName = competitors.find((c) => c.id === selectedCompetitor)?.name || selectedCompetitor || 'all tracked competitors';
+      const dateRangeStr = startDate || endDate ? `between ${startDate || 'earliest'} and ${endDate || 'latest'}` : 'across available history';
 
-      const prompt = `Analyze strategic evolution for ${targetCompName} ${dateRangeStr} based on retrieved Hindsight memories.`;
+      const prompt = `Analyze strategic evolution for ${targetCompName} ${dateRangeStr} based strictly on retrieved persisted events.`;
 
       const res = await api.sendChatMessage({
         message: prompt,
         competitorId: selectedCompetitor || null
       });
 
+      setNeedsAdminSession(false);
       setAiAnalysis({
         reply: res.reply,
         memoriesUsed: res.memoriesUsed || [],
@@ -109,40 +180,56 @@ export default function Timeline() {
       });
     } catch (err) {
       console.error('Failed to run AI analysis:', err);
+      if (err.status === 401 || err.status === 403) {
+        setNeedsAdminSession(true);
+      }
       setAiAnalysis({
-        reply: `⚠️ Error generating AI analysis: ${err.message}`
+        reply: `Error generating AI analysis: ${err.message}`
       });
     } finally {
       setAnalyzing(false);
     }
   };
 
+  const handleUnlockAndRetryAnalysis = async (e) => {
+    e.preventDefault();
+    if (!adminKeyInput.trim()) return;
+    const key = adminKeyInput.trim();
+    setAdminKeyInput('');
+    setAuthError(null);
+    try {
+      await api.loginAdminSession(key);
+      setNeedsAdminSession(false);
+      await handleRunAIAnalysis();
+    } catch (err) {
+      setAuthError(err.message || 'Admin authentication failed.');
+    }
+  };
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-800">
         <div>
           <div className="flex items-center space-x-2 text-xs font-semibold text-brand-400 uppercase tracking-widest mb-1">
             <Database className="w-4 h-4" />
-            <span>Persistent Chronological Memory Stream</span>
+            <span>Chronological Intelligence Stream</span>
           </div>
           <h1 className="text-3xl font-extrabold text-white tracking-tight">
-            Competitor Events Timeline
+            Competitive Events Timeline
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Track historical event patterns, pricing pivots, hiring waves, and product releases across time.
+            Provenance-tracked chronology distinguishing event occurrence dates from discovery dates and source quality.
           </p>
         </div>
 
-        {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={handleRunAIAnalysis}
-            className="flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-brand-600 to-indigo-600 hover:from-brand-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-lg shadow-brand-600/25 transition-all"
+            className="flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white text-xs font-semibold transition-all"
           >
             <Sparkles className="w-4 h-4" />
-            <span>AI Strategic Evolution Analysis</span>
+            <span>Summarize Filtered Events</span>
           </button>
 
           <button
@@ -157,59 +244,65 @@ export default function Timeline() {
 
       {/* Filter Control Bar */}
       <div className="glass-panel rounded-2xl p-5 border border-slate-800 space-y-4">
-        
-        {/* Search Bar & Primary Selectors */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-          
-          {/* Search Input */}
-          <div className="md:col-span-2 relative">
-            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-            <input
-              type="text"
-              placeholder="Search title, description, or tags..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-10 pr-4 py-2.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-brand-500"
-            />
-          </div>
-
-          {/* Competitor Selector */}
-          <div>
-            <select
-              value={selectedCompetitor}
-              onChange={(e) => setSelectedCompetitor(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+          <form onSubmit={handleSearchSubmit} className="md:col-span-2 relative flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+              <input
+                type="text"
+                placeholder="Search title, description, or tags..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-10 pr-4 py-2.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-brand-500"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 border border-slate-700 shrink-0"
             >
-              <option value="">All Competitors (NovaStack, CloudForge, DataPilot)</option>
-              {competitors.map(c => (
-                <option key={c.id} value={c.id}>{c.name} ({c.category})</option>
-              ))}
-            </select>
-          </div>
+              Search
+            </button>
+          </form>
 
-          {/* Category Dropdown */}
-          <div>
-            <select
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
-            >
-              <option value="">All Event Categories</option>
-              {categories.map(c => (
-                <option key={c.name} value={c.name}>{c.name}</option>
-              ))}
-            </select>
-          </div>
+          <select
+            value={selectedCompetitor}
+            onChange={(e) => setSelectedCompetitor(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
+          >
+            <option value="">All Tracked Competitors</option>
+            {competitors.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
 
+          <select
+            value={selectedCategory}
+            onChange={(e) => setSelectedCategory(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
+          >
+            <option value="">All Categories</option>
+            {categories.map((c) => (
+              <option key={c.name} value={c.name}>{c.name}</option>
+            ))}
+          </select>
+
+          <select
+            value={evidenceFilter}
+            onChange={(e) => setEvidenceFilter(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
+          >
+            <option value="">All Evidence Qualities</option>
+            <option value="full_page">Full Page Verified</option>
+            <option value="manual">Manual w/ Source</option>
+            <option value="snippet_only">Snippet Only</option>
+            <option value="unverified">Unverified</option>
+          </select>
         </div>
 
-        {/* Date Filter & Category Quick Chips */}
         <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-slate-800/80 text-xs">
-          
-          {/* Date Range Inputs */}
-          <div className="flex items-center space-x-2 text-slate-300 font-medium">
+          <div className="flex flex-wrap items-center gap-2 text-slate-300 font-medium">
             <Calendar className="w-4 h-4 text-slate-500" />
-            <span>Time Range:</span>
+            <span>Date Range:</span>
             <input
               type="date"
               value={startDate}
@@ -233,9 +326,8 @@ export default function Timeline() {
             )}
           </div>
 
-          {/* Quick Category Filters */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {categories.map(cat => {
+            {categories.map((cat) => {
               const Icon = cat.icon;
               const isSelected = selectedCategory === cat.name;
               return (
@@ -244,7 +336,7 @@ export default function Timeline() {
                   onClick={() => setSelectedCategory(isSelected ? '' : cat.name)}
                   className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all ${
                     isSelected
-                      ? 'bg-brand-600 text-white border-brand-500 shadow-sm'
+                      ? 'bg-brand-600 text-white border-brand-500'
                       : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border-slate-800'
                   }`}
                 >
@@ -254,52 +346,77 @@ export default function Timeline() {
               );
             })}
           </div>
-
         </div>
-
       </div>
 
-      {/* AI Analysis Panel Output */}
+      {error && (
+        <div className="p-4 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            onClick={() => fetchTimelineData(debouncedQuery)}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {showAnalysisPanel && (
-        <div className="glass-panel rounded-2xl p-6 border border-brand-500/40 bg-slate-950/90 relative shadow-2xl">
+        <div className="glass-panel rounded-2xl p-6 border border-brand-500/40 bg-slate-950/90 relative">
           <button
             onClick={() => setShowAnalysisPanel(false)}
             className="absolute top-4 right-4 text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
           >
             <X className="w-5 h-5" />
           </button>
-
           <div className="flex items-center space-x-3 mb-4">
-            <div className="p-2 rounded-xl bg-brand-600/20 text-brand-400 border border-brand-500/30">
-              <Sparkles className="w-6 h-6 animate-pulse" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-white">
-                CompIntel AI Strategic Evolution Analysis
-              </h3>
-              <p className="text-xs text-slate-400">
-                Evidence-based report generated from Hindsight memory vectors
-              </p>
-            </div>
+            <Sparkles className="w-5 h-5 text-brand-400" />
+            <h3 className="text-base font-bold text-white">Timeline Evidence Synthesis</h3>
           </div>
-
           {analyzing ? (
-            <div className="py-8 text-center space-y-3">
-              <RefreshCw className="w-8 h-8 text-brand-400 animate-spin mx-auto" />
-              <p className="text-xs font-semibold text-slate-300">
-                Retrieving Hindsight memory nodes & synthesizing strategic trajectory patterns...
-              </p>
+            <div className="py-6 text-center text-xs text-slate-300">
+              <RefreshCw className="w-6 h-6 text-brand-400 animate-spin mx-auto mb-2" />
+              Synthesizing persisted timeline events...
             </div>
           ) : (
-            <div className="space-y-4">
-              <div className="prose prose-invert max-w-none text-xs sm:text-sm leading-relaxed text-slate-200 bg-slate-900/90 p-5 rounded-xl border border-slate-800 whitespace-pre-line">
+            <div className="space-y-3">
+              {needsAdminSession && (
+                <form onSubmit={handleUnlockAndRetryAnalysis} className="p-3 rounded-xl bg-slate-900 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                  <div className="flex items-center space-x-2 text-xs text-amber-300 font-semibold shrink-0">
+                    <KeyRound className="w-4 h-4" />
+                    <span>Admin Session Required:</span>
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={adminKeyInput}
+                    onChange={(e) => setAdminKeyInput(e.target.value)}
+                    placeholder="Enter server ADMIN_API_KEY..."
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!adminKeyInput.trim() || analyzing}
+                    className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    Unlock &amp; Summarize
+                  </button>
+                </form>
+              )}
+              {authError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs">
+                  {authError}
+                </div>
+              )}
+              <div className="text-xs sm:text-sm leading-relaxed text-slate-200 bg-slate-900/90 p-4 rounded-xl border border-slate-800 whitespace-pre-line">
                 {aiAnalysis?.reply}
               </div>
-
               {aiAnalysis?.provider && (
-                <div className="flex items-center justify-between text-[11px] text-slate-500 font-mono pt-2 border-t border-slate-900">
-                  <span>Engine: {aiAnalysis.provider}</span>
-                  <span>Hindsight Nodes Consulted: {aiAnalysis.memoriesUsed?.length || 0}</span>
+                <div className="text-[11px] text-slate-500 font-mono">
+                  Engine: {aiAnalysis.provider} • Consulted: {aiAnalysis.memoriesUsed?.length || 0} record(s)
                 </div>
               )}
             </div>
@@ -307,125 +424,113 @@ export default function Timeline() {
         </div>
       )}
 
-      {/* Main Timeline View */}
+      {/* Main Timeline Stream */}
       {loading ? (
         <div className="py-16 text-center text-slate-400 space-y-3">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-500 mx-auto" />
-          <p className="text-xs font-semibold">Querying Hindsight Memory Vectors...</p>
+          <p className="text-xs font-semibold">Querying Persisted Timeline Events...</p>
         </div>
       ) : events.length === 0 ? (
         <div className="glass-panel rounded-2xl p-12 text-center text-slate-400 space-y-3">
           <Database className="w-10 h-10 mx-auto text-slate-600" />
-          <h3 className="text-base font-bold text-white">No Historical Events Found</h3>
-          <p className="text-xs text-slate-500">No events matched the selected competitor or date criteria.</p>
+          <h3 className="text-base font-bold text-white">No intelligence events match these filters.</h3>
+          <p className="text-xs text-slate-500">
+            Clear filters, run live web research on a competitor profile, or index a verified event.
+          </p>
         </div>
       ) : (
-        <div className="relative pl-4 sm:pl-8 border-l-2 border-slate-800 space-y-8 my-4">
-          {events.map((evt, idx) => {
-            const catMeta = getCategoryMeta(evt.category);
-            const CategoryIcon = catMeta.icon;
+        <div className="space-y-6">
+          <div className="relative pl-4 sm:pl-8 border-l-2 border-slate-800 space-y-6 my-4">
+            {events.map((evt, idx) => {
+              const catMeta = getCategoryMeta(evt.category);
+              const CategoryIcon = catMeta.icon;
+              const safeSource = [evt.sourceUrl, evt.source].find((u) => isValidHttpUrl(u)) || null;
+              const historicalFlag = isNewlyDiscoveredHistorical(evt);
 
-            return (
-              <div key={evt.id || idx} className="relative group">
-                
-                {/* Node Icon Circle on Timeline Spine */}
-                <div className={`absolute -left-[25px] sm:-left-[41px] top-1.5 p-2 rounded-full border shadow-lg ${catMeta.color}`}>
-                  <CategoryIcon className="w-4 h-4" />
-                </div>
+              return (
+                <div key={evt.id || idx} className="relative group">
+                  <div className={`absolute -left-[25px] sm:-left-[41px] top-1.5 p-2 rounded-full border shadow-lg ${catMeta.color}`}>
+                    <CategoryIcon className="w-4 h-4" />
+                  </div>
 
-                {/* Event Card Panel */}
-                <div className="glass-panel rounded-2xl p-5 border border-slate-800 hover:border-brand-500/40 transition-colors space-y-3">
-                  
-                  {/* Top Card Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center space-x-2">
-                      {/* Competitor Pill */}
-                      <span className="font-bold text-xs text-brand-300 bg-brand-950 px-2.5 py-1 rounded-md border border-brand-800/60">
-                        {evt.competitorName || evt.competitor}
-                      </span>
-
-                      {/* Category Badge */}
-                      <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border flex items-center space-x-1 ${catMeta.color}`}>
-                        <CategoryIcon className="w-3 h-3" />
-                        <span>{evt.category}</span>
-                      </span>
-
-                      {/* Severity Pill */}
-                      {evt.severity && (
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
-                          evt.severity === 'CRITICAL' ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' :
-                          evt.severity === 'HIGH' ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' :
-                          'bg-slate-800 text-slate-300 border-slate-700'
-                        }`}>
-                          {evt.severity}
+                  <div className="glass-panel rounded-2xl p-5 border border-slate-800 hover:border-brand-500/40 transition-colors space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link
+                          to={`/competitors/${evt.competitorId}`}
+                          className="font-bold text-xs text-brand-300 bg-brand-950 px-2.5 py-1 rounded-md border border-brand-800/60 hover:text-white"
+                        >
+                          {evt.competitorName || evt.competitor}
+                        </Link>
+                        <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${catMeta.color}`}>
+                          {evt.category}
                         </span>
+                        <SeverityBadge severity={evt.severity} />
+                        <EvidenceQualityBadge quality={evt.evidenceQuality} />
+                        {historicalFlag && (
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-amber-500/30 font-mono">
+                            Newly Discovered Historical
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {evt.eventDate
+                          ? `Event: ${evt.eventDate}`
+                          : (evt.publicationDate ? `Published: ${evt.publicationDate}` : 'Date: Unspecified')}
+                        {evt.detectedAt ? ` • Indexed ${new Date(evt.detectedAt).toLocaleDateString()}` : ''}
+                      </div>
+                    </div>
+
+                    <h3 className="text-base font-bold text-white">{evt.title}</h3>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                      {evt.description || evt.summary}
+                    </p>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800/80 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-500">
+                        <span>id: {evt.id}</span>
+                        {evt.sourceId && <span>• sourceId: {evt.sourceId}</span>}
+                      </div>
+
+                      {safeSource && (
+                        <a
+                          href={safeSource}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center space-x-1 text-brand-400 hover:text-brand-300 transition-colors text-xs font-semibold"
+                        >
+                          <span>Verified Source</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
                       )}
                     </div>
-
-                    {/* Hindsight Memory Stored Indicator */}
-                    <div className="flex items-center space-x-2 text-xs">
-                      <span className="flex items-center space-x-1.5 px-2.5 py-1 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-800/80 font-mono text-[11px]">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Stored in Hindsight Memory</span>
-                      </span>
-
-                      <span className="text-slate-400 font-mono text-xs">
-                        {evt.date}
-                      </span>
-                    </div>
                   </div>
-
-                  {/* Title */}
-                  <h3 className="text-base font-bold text-white group-hover:text-brand-300 transition-colors">
-                    {evt.title}
-                  </h3>
-
-                  {/* Description */}
-                  <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                    {evt.description || evt.summary}
-                  </p>
-
-                  {/* Footer Meta & Source */}
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-800/80 text-xs">
-                    <div className="flex flex-wrap gap-1">
-                      {evt.tags?.map((tag, tIdx) => (
-                        <span key={tIdx} className="text-[10px] px-2 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
-                          #{tag}
-                        </span>
-                      ))}
-                    </div>
-
-                    {evt.source && (
-                      <a
-                        href={evt.source}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center space-x-1 text-slate-400 hover:text-brand-300 transition-colors text-[11px]"
-                      >
-                        <span>Source Signal</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-
                 </div>
+              );
+            })}
+          </div>
 
-              </div>
-            );
-          })}
+          {events.length >= limit && limit < 200 && (
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={() => setLimit((l) => Math.min(200, l + 50))}
+                className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Load More Events
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Index Custom Event Modal */}
       <NewEventModal
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         competitors={competitors}
-        onEventAdded={(newEvent) => {
-          setEvents([...events, newEvent].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()));
-        }}
+        onEventAdded={() => fetchTimelineData(debouncedQuery)}
       />
-
     </div>
   );
 }

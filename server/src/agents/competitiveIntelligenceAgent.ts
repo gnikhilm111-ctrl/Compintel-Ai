@@ -23,11 +23,12 @@
  * - Mention what cannot be confidently concluded.
  */
 
-import { hindsightMemoryService, deduplicateSemanticMemories } from '../services/hindsightMemoryService.js';
+import { hindsightMemoryService, isHindsightConfigured, deduplicateSemanticMemories } from '../services/hindsightMemoryService.js';
 import { competitorService } from '../services/competitorService.js';
+import { eventService } from '../services/eventService.js';
 import { llmService } from '../services/llmService.js';
-import { toolHandlers } from '../tools/agentTools.ts';
 import { logger } from '../utils/logger.js';
+import { sanitizeUntrustedText } from '../utils/validation.js';
 
 export interface MemoryNode {
   id: string;
@@ -74,14 +75,20 @@ export async function runCompetitiveAnalysis(
   question: string,
   competitorId?: string
 ): Promise<AnalysisResult> {
-  logger.agent('CompetitiveIntelligenceAgent', `Executing runCompetitiveAnalysis: "${question}"`);
+  const cleanQuestion = sanitizeUntrustedText(String(question || ''), 2000);
+  logger.agent('CompetitiveIntelligenceAgent', `Executing runCompetitiveAnalysis: "${cleanQuestion}"`);
 
   // 1. Identify target competitor(s)
   const allCompetitors = await competitorService.getAllCompetitors();
   let targetCompetitorIds: string[] = [];
 
   if (competitorId) {
-    targetCompetitorIds = [competitorId];
+    const matchedComp = allCompetitors.find(
+      (c) =>
+        (c.id && c.id.toLowerCase() === competitorId.toLowerCase()) ||
+        (c.slug && c.slug.toLowerCase() === competitorId.toLowerCase())
+    );
+    targetCompetitorIds = [matchedComp ? matchedComp.id : competitorId];
   } else {
     const qLower = question.toLowerCase();
     allCompetitors.forEach((c) => {
@@ -100,11 +107,31 @@ export async function runCompetitiveAnalysis(
   
   logger.info(`[CompetitiveIntelligenceAgent] Querying Hindsight memory: question="${question}", competitorId="${primaryCompId || 'all'}"`);
 
-  const rawRetrieved: MemoryNode[] = await hindsightMemoryService.queryMemory({
-    competitorId: primaryCompId,
-    query: question,
-    limit: 20
-  });
+  let rawRetrieved: MemoryNode[] = [];
+  try {
+    const dbEvents = await eventService.getEvents({
+      competitorId: primaryCompId,
+      limit: primaryCompId ? 25 : 50
+    });
+    if (Array.isArray(dbEvents)) {
+      rawRetrieved.push(...(dbEvents as MemoryNode[]));
+    }
+
+    if (isHindsightConfigured()) {
+      const queryResult = await hindsightMemoryService.queryMemory({
+        competitorId: primaryCompId,
+        query: cleanQuestion,
+        limit: 20
+      });
+      if (Array.isArray(queryResult)) {
+        rawRetrieved.push(...queryResult);
+      }
+    }
+  } catch (err) {
+    logger.warn('[CompetitiveIntelligenceAgent] Memory query failed; continuing with collected evidence:', {
+      error: (err as Error).message
+    });
+  }
 
   const rawCandidateCount = rawRetrieved.length;
   logger.info(`[CompetitiveIntelligenceAgent] Retrieved ${rawCandidateCount} raw candidate memory node(s) from Hindsight.`);
@@ -128,11 +155,26 @@ export async function runCompetitiveAnalysis(
     if (matched.length > 0) filteredMemories = matched;
   }
 
-  // 5. Sort by relevance / quality and select top 10 evidence items (MAX_EVIDENCE_COUNT = 10)
+  // 5. Sort by relevance / keyword match / recency and select top 10 evidence items (MAX_EVIDENCE_COUNT = 10)
+  const queryTerms = cleanQuestion
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
+  const keywordMatchScore = (m: MemoryNode) => {
+    if (queryTerms.length === 0) return 0;
+    const text = `${m.title || ''} ${m.summary || ''} ${m.category || ''} ${m.strategicShift || ''}`.toLowerCase();
+    let hits = 0;
+    for (const term of queryTerms) {
+      if (text.includes(term)) hits += 1;
+    }
+    return hits / queryTerms.length;
+  };
+
   filteredMemories.sort((a, b) => {
-    const scoreA = a.relevanceScore ?? a.hindsightVectorSimilarity ?? 0;
-    const scoreB = b.relevanceScore ?? b.hindsightVectorSimilarity ?? 0;
-    return scoreB - scoreA;
+    const scoreA = a.relevanceScore ?? a.hindsightVectorSimilarity ?? keywordMatchScore(a);
+    const scoreB = b.relevanceScore ?? b.hindsightVectorSimilarity ?? keywordMatchScore(b);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime();
   });
 
   const MAX_EVIDENCE_COUNT = 10;
@@ -148,10 +190,11 @@ export async function runCompetitiveAnalysis(
     title: m.title,
     category: m.category,
     severity: m.severity || 'HIGH',
-    impactScore: m.impactScore || 75,
-    summary: m.summary || m.description,
-    sourceUrl: m.sourceUrl || m.source || 'https://compintel.ai/signal',
-    relevanceScore: m.relevanceScore ?? m.hindsightVectorSimilarity ?? 0.9
+    impactScore: m.impactScore ?? null,
+    strategicShift: m.strategicShift || null,
+    summary: m.summary || (m as unknown as { description?: string }).description,
+    sourceUrl: m.sourceUrl || (m as unknown as { source?: string }).source || null,
+    relevanceScore: m.relevanceScore ?? m.hindsightVectorSimilarity ?? null
   }));
 
   // 7. Timeline events sorted chronologically
@@ -191,10 +234,10 @@ REQUIRED RESPONSE STRUCTURE:
 ### UNCERTAINTY
 - Mention what cannot be confidently concluded from the available evidence.`;
 
-  // 9. Send compact evidence context to Groq LLM
+  // 9. Send compact evidence context to Groq LLM (tools explicitly disabled)
   const llmResult = await llmService.generateCompletion({
     systemPrompt,
-    userMessage: `User Question: "${question}"\nTarget Competitor Scope: ${targetCompetitorIds.join(', ') || 'All Tracked Competitors'}`,
+    userMessage: `User Question: "${cleanQuestion}"\nTarget Competitor Scope: ${targetCompetitorIds.join(', ') || 'All Tracked Competitors'}`,
     memoryContext: compactEvidence,
     enableTools: false
   });

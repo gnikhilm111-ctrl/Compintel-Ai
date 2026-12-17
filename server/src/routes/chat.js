@@ -4,25 +4,55 @@
 
 import express from 'express';
 import { runCompetitiveAnalysis } from '../agents/competitiveIntelligenceAgent.ts';
+import { competitorService } from '../services/competitorService.js';
+import { sanitizeUntrustedText } from '../utils/validation.js';
+import { createRateLimiter, requireWriteAuth } from '../middleware/security.js';
 
 const router = express.Router();
+
+const chatRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  message: 'AI analysis rate limit exceeded. Please wait before submitting another request.'
+});
 
 /**
  * POST /api/chat
  * Main conversational interface for AI Analyst connected to Hindsight Memory & Groq LLM
  */
-router.post('/', async (req, res) => {
+router.post('/', requireWriteAuth, chatRateLimiter, async (req, res) => {
   try {
-    const { message, competitorId } = req.body;
+    const { message, competitorId } = req.body || {};
 
-    if (!message || typeof message !== 'string') {
+    if (!message || typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({
         success: false,
-        error: "Field 'message' is required and must be a string."
+        error: "Field 'message' is required and must be a non-empty string."
       });
     }
 
-    const result = await runCompetitiveAnalysis(message, competitorId);
+    if (message.trim().length > 2000) {
+      return res.status(400).json({
+        success: false,
+        error: "Field 'message' must be at most 2000 characters."
+      });
+    }
+
+    let validCompetitorId;
+    if (competitorId !== undefined && competitorId !== null && String(competitorId).trim() !== '') {
+      const normalizedComp = String(competitorId).trim().toLowerCase();
+      const validIds = await competitorService.getValidCompetitorIds();
+      if (!validIds.includes(normalizedComp)) {
+        return res.status(404).json({
+          success: false,
+          error: `Unknown competitorId '${competitorId}'.`
+        });
+      }
+      validCompetitorId = normalizedComp;
+    }
+
+    const cleanMessage = sanitizeUntrustedText(message, 2000);
+    const result = await runCompetitiveAnalysis(cleanMessage, validCompetitorId);
 
     res.json({
       success: true,
@@ -35,7 +65,8 @@ router.post('/', async (req, res) => {
       timestamp: result.meta.timestamp
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const msg = process.env.NODE_ENV === 'production' ? 'Internal server error' : err.message;
+    res.status(err.statusCode || 500).json({ success: false, error: msg });
   }
 });
 

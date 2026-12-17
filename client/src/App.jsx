@@ -5,6 +5,8 @@ import Dashboard from './pages/Dashboard';
 import CompetitorProfile from './pages/CompetitorProfile';
 import Timeline from './pages/Timeline';
 import AIAnalyst from './pages/AIAnalyst';
+import Alerts from './pages/Alerts';
+import Comparison from './pages/Comparison';
 
 export default function App() {
   return (
@@ -18,9 +20,11 @@ export default function App() {
         <main className="flex-1">
           <Routes>
             <Route path="/" element={<Dashboard />} />
-            <Route path="/competitors" element={<Navigate to="/competitors/nexus-ai" replace />} />
+            <Route path="/competitors" element={<CompetitorProfile />} />
             <Route path="/competitors/:id" element={<CompetitorProfile />} />
+            <Route path="/compare" element={<Comparison />} />
             <Route path="/timeline" element={<Timeline />} />
+            <Route path="/alerts" element={<Alerts />} />
             <Route path="/analyst" element={<AIAnalyst />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

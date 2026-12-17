@@ -1,18 +1,24 @@
 /**
- * CompIntel AI - Local Function Tools for Agent Engine
- * 
- * Implements simple, deterministic function tools connected to Hindsight / mock data.
- * Compatible with OpenAI / Groq tool-calling specification (tool_choice="auto").
+ * CompIntel AI - Function Tools for Agent Engine
+ *
+ * Strictly separates read-only query tools from mutating write tools.
+ * Read-only LLM tool-calling schemas never expose `storeCompetitorEvent`.
+ * Any mutating operation requires explicit application-side authorization and schema validation.
  */
 
-import { hindsightMemoryService } from '../services/hindsightMemoryService.js';
+import { eventService } from '../services/eventService.js';
 import { competitorService } from '../services/competitorService.js';
 import { logger } from '../utils/logger.js';
+import { validateEventPayload } from '../utils/validation.js';
+
+// =========================================================================
+// READ-ONLY TOOLS (Safe for explicit opt-in LLM tool execution)
+// =========================================================================
 
 // Tool 1: getCompetitorMemory
 export async function getCompetitorMemory({ competitorId, query }: { competitorId?: string; query?: string }) {
   logger.info(`[TOOL:getCompetitorMemory] competitorId="${competitorId}", query="${query}"`);
-  return hindsightMemoryService.queryMemory({ competitorId, query, limit: 10 });
+  return eventService.getEvents({ competitorId, query, limit: 10 });
 }
 
 // Tool 2: getCompetitorTimeline
@@ -26,26 +32,26 @@ export async function getCompetitorTimeline({
   endDate?: string;
 }) {
   logger.info(`[TOOL:getCompetitorTimeline] competitorId="${competitorId}", startDate="${startDate}", endDate="${endDate}"`);
-  let events = competitorId 
-    ? await hindsightMemoryService.getCompetitorMemory(competitorId)
-    : await hindsightMemoryService.getAllEvents();
+  let events = competitorId
+    ? await eventService.getEventsByCompetitor(competitorId)
+    : await eventService.getEvents({ limit: 100 });
 
   if (!Array.isArray(events)) events = [];
 
   if (startDate) {
-    events = events.filter((e) => new Date(e.date) >= new Date(startDate));
+    events = events.filter((e) => e.date && new Date(e.date) >= new Date(startDate));
   }
   if (endDate) {
-    events = events.filter((e) => new Date(e.date) <= new Date(endDate));
+    events = events.filter((e) => e.date && new Date(e.date) <= new Date(endDate));
   }
 
-  return events.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  return events.sort((a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
 }
 
 // Tool 3: compareCompetitors
 export async function compareCompetitors({ competitorA, competitorB }: { competitorA: string; competitorB: string }) {
   logger.info(`[TOOL:compareCompetitors] competitorA="${competitorA}", competitorB="${competitorB}"`);
-  
+
   const compA = await competitorService.getCompetitorById(competitorA);
   const compB = await competitorService.getCompetitorById(competitorB);
 
@@ -78,113 +84,129 @@ export async function compareCompetitors({ competitorA, competitorB }: { competi
   };
 }
 
-// Tool 4: storeCompetitorEvent
-export async function storeCompetitorEvent({
-  competitor,
-  date,
-  category,
-  title,
-  description,
-  source
-}: {
-  competitor: string;
-  date?: string;
-  category?: string;
-  title: string;
-  description: string;
-  source?: string;
-}) {
-  logger.info(`[TOOL:storeCompetitorEvent] competitor="${competitor}", title="${title}"`);
-  
-  const createdEvent = await hindsightMemoryService.storeEvent({
-    competitorId: competitor,
-    title,
-    summary: description,
-    category: category || "General",
-    date: date || new Date().toISOString().split('T')[0],
-    sourceUrl: source || "https://compintel.ai/signal"
-  });
-
-  return {
-    success: true,
-    message: "Event successfully indexed into Hindsight Memory",
-    event: createdEvent
-  };
-}
-
-// Map of Tool Handlers
-export const toolHandlers: Record<string, Function> = {
+export const readOnlyToolHandlers: Record<string, Function> = {
   getCompetitorMemory,
   getCompetitorTimeline,
-  compareCompetitors,
-  storeCompetitorEvent
+  compareCompetitors
 };
 
-// Groq / OpenAI Compatible Tools JSON Schema
-export const agentToolsSchema = [
+// Backward-compatible alias strictly restricted to read-only tools
+export const toolHandlers: Record<string, Function> = readOnlyToolHandlers;
+
+export const readOnlyToolsSchema = [
   {
-    type: "function",
+    type: 'function',
     function: {
-      name: "getCompetitorMemory",
-      description: "Query long-term Hindsight memory nodes for a specific competitor or keyword search.",
+      name: 'getCompetitorMemory',
+      description: 'Query long-term Hindsight memory nodes for a specific competitor or keyword search.',
       parameters: {
-        type: "object",
+        type: 'object',
         properties: {
-          competitorId: { type: "string", description: "Target competitor ID (e.g. novastack, cloudforge, datapilot)" },
-          query: { type: "string", description: "Search query or keyword" }
+          competitorId: { type: 'string', description: 'Target competitor ID (e.g. novastack, cloudforge, datapilot)' },
+          query: { type: 'string', description: 'Search query or keyword' }
         },
         required: []
       }
     }
   },
   {
-    type: "function",
+    type: 'function',
     function: {
-      name: "getCompetitorTimeline",
-      description: "Retrieve chronological event timeline for a competitor within optional date range.",
+      name: 'getCompetitorTimeline',
+      description: 'Retrieve chronological event timeline for a competitor within optional date range.',
       parameters: {
-        type: "object",
+        type: 'object',
         properties: {
-          competitorId: { type: "string", description: "Target competitor ID (e.g. novastack, cloudforge, datapilot)" },
-          startDate: { type: "string", description: "Filter start date (YYYY-MM-DD)" },
-          endDate: { type: "string", description: "Filter end date (YYYY-MM-DD)" }
+          competitorId: { type: 'string', description: 'Target competitor ID (e.g. novastack, cloudforge, datapilot)' },
+          startDate: { type: 'string', description: 'Filter start date (YYYY-MM-DD)' },
+          endDate: { type: 'string', description: 'Filter end date (YYYY-MM-DD)' }
         },
         required: []
       }
     }
   },
   {
-    type: "function",
+    type: 'function',
     function: {
-      name: "compareCompetitors",
-      description: "Compare two competitors side-by-side across threat levels, tech stack, and strategic focus.",
+      name: 'compareCompetitors',
+      description: 'Compare two competitors side-by-side across threat levels, tech stack, and strategic focus.',
       parameters: {
-        type: "object",
+        type: 'object',
         properties: {
-          competitorA: { type: "string", description: "First competitor ID (e.g. novastack)" },
-          competitorB: { type: "string", description: "Second competitor ID (e.g. cloudforge)" }
+          competitorA: { type: 'string', description: 'First competitor ID (e.g. novastack)' },
+          competitorB: { type: 'string', description: 'Second competitor ID (e.g. cloudforge)' }
         },
-        required: ["competitorA", "competitorB"]
-      }
-    }
-  },
-  {
-    type: "function",
-    function: {
-      name: "storeCompetitorEvent",
-      description: "Index a new competitor event into long-term Hindsight memory.",
-      parameters: {
-        type: "object",
-        properties: {
-          competitor: { type: "string", description: "Target competitor ID (e.g. novastack)" },
-          date: { type: "string", description: "Event date (YYYY-MM-DD)" },
-          category: { type: "string", description: "Event category (Pricing, Product, Feature, Hiring, Partnership, Marketing, Messaging, Strategy)" },
-          title: { type: "string", description: "Concise event title" },
-          description: { type: "string", description: "Detailed description of the competitor move" },
-          source: { type: "string", description: "Signal URL or reference source" }
-        },
-        required: ["competitor", "title", "description"]
+        required: ['competitorA', 'competitorB']
       }
     }
   }
 ];
+
+// =========================================================================
+// MUTATING TOOLS (NEVER exposed to read-only LLM workflows)
+// Requires explicit server-side `executionContext.authorized === true`.
+// =========================================================================
+
+export async function storeCompetitorEvent(
+  {
+    competitor,
+    date,
+    category,
+    title,
+    description,
+    source
+  }: {
+    competitor: string;
+    date?: string;
+    category?: string;
+    title: string;
+    description: string;
+    source?: string;
+  },
+  executionContext: { authorized?: boolean } = {}
+) {
+  if (!executionContext || executionContext.authorized !== true) {
+    logger.warn('[TOOL:storeCompetitorEvent] Rejected unauthorized mutating tool invocation.');
+    return {
+      success: false,
+      error: 'Unauthorized: mutating memory writes require explicit application-side authorization.'
+    };
+  }
+
+  logger.info(`[TOOL:storeCompetitorEvent] competitor="${competitor}", title="${title}"`);
+
+  const validIds = await competitorService.getValidCompetitorIds();
+  const validation = validateEventPayload(
+    {
+      competitorId: competitor,
+      date,
+      category: category || 'General',
+      title,
+      summary: description,
+      sourceUrl: source
+    },
+    validIds
+  );
+
+  if (!validation.valid) {
+    return {
+      success: false,
+      error: validation.errors.join(' ')
+    };
+  }
+
+  const createdEvent = await eventService.createEvent(validation.data);
+
+  return {
+    success: true,
+    message: 'Event successfully indexed into memory',
+    event: createdEvent
+  };
+}
+
+export const mutatingToolHandlers: Record<string, Function> = {
+  storeCompetitorEvent
+};
+
+// Expose ONLY read-only tools in default agentToolsSchema
+export const agentToolsSchema = readOnlyToolsSchema;

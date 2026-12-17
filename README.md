@@ -331,19 +331,80 @@ npm install
 
 ## Environment Variables
 
-Create a `.env` file inside the `server` folder.
+Create a `.env` file inside the `server` folder (see `server/.env.example`).
 
 Example:
 
 ```env
+NODE_ENV=development
 PORT=5000
-GROQ_API_KEY=your_groq_api_key
-HINDSIGHT_API_KEY=your_hindsight_api_key
+DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/compintel_ai?schema=public
+ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+GROQ_API_KEY=
+HINDSIGHT_API_KEY=
+HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io
+HINDSIGHT_BANK_ID=compintel-memory
+ADMIN_API_KEY=
+ENABLE_DEBUG_ENDPOINTS=false
+RESEARCH_PROVIDER=
+TAVILY_API_KEY=
+BRAVE_SEARCH_API_KEY=
+RESEARCH_MAX_QUERIES=4
+RESEARCH_MAX_RESULTS_PER_QUERY=5
+RESEARCH_MAX_PAGES_FETCH=6
+RESEARCH_TIMEOUT_MS=8000
+ROBOTS_CACHE_TTL_MS=900000
+ROBOTS_TIMEOUT_MS=5000
 ```
 
-Do not upload your actual API keys to GitHub.
+### Security & Authentication Notes
 
-The project includes a `.env.example` file that can be used as a reference.
+- **Never** upload `.env` or actual API keys to GitHub, and **never** expose `ADMIN_API_KEY` or `DATABASE_URL` in `client/` or `VITE_*` variables.
+- Generate a strong `ADMIN_API_KEY` on the server (e.g. `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`).
+- Write operations (`POST/PUT/PATCH/DELETE /api/competitors`, `POST /api/events`, `POST /api/competitors/:id/research`) fail closed unless `ADMIN_API_KEY` is configured and the caller presents either:
+  - A server-managed `HttpOnly` cookie session (`POST /api/auth/session`) paired with an `x-csrf-token` header, or
+  - An explicit `x-api-key` / `Authorization: Bearer <token>` header.
+- Without `DATABASE_URL`, structured persistence endpoints fail cleanly with HTTP `503 DatabaseUnavailableError` rather than fabricating in-memory records.
+- Without `GROQ_API_KEY` or `HINDSIGHT_API_KEY`, the platform runs with PostgreSQL as the canonical structured store while AI extraction / semantic memory remain honestly optional.
+
+### Database Setup (PostgreSQL + Prisma)
+
+#### Windows PowerShell Setup (Development + Isolated Test Database)
+
+1. Create isolated development and test databases in local PostgreSQL (you will be prompted for your `postgres` password; URL-encode special characters like `@`, `#`, `%` if present in the password):
+
+```powershell
+& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE compintel_ai;"
+& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE compintel_ai_test;"
+```
+
+2. Copy `server\.env.example` to `server\.env` and set `DATABASE_URL` and `TEST_DATABASE_URL` (never place these in `client/` or commit `.env` to Git):
+
+```powershell
+Copy-Item server\.env.example server\.env
+# Then set inside server/.env:
+# DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai?schema=public
+# TEST_DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai_test?schema=public
+```
+
+3. Generate Prisma client and apply migrations to the development database:
+
+```powershell
+npm run db:generate --workspace=server
+npm run db:deploy --workspace=server
+# Optional (dev only): seed 3 clearly labeled Demo competitor profiles (no fake events)
+npm run db:seed --workspace=server
+```
+
+4. Apply migrations to the isolated test database and run real PostgreSQL integration tests:
+
+```powershell
+$env:DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai_test?schema=public"
+npx --workspace=server prisma migrate deploy --schema=prisma/schema.prisma
+$env:TEST_DATABASE_URL=$env:DATABASE_URL
+$env:DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai?schema=public"
+npm run test:pg --workspace=server
+```
 
 ---
 

@@ -1,0 +1,391 @@
+// CompIntel AI - PostgreSQL Database Schema (Phase 3)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Competitor {
+  id             String   @id @default(cuid())
+  slug           String   @unique
+  name           String
+  website        String?
+  industry       String   @default("General")
+  description    String   @default("")
+  tagline        String?
+  strategicFocus String[] @default([])
+  techStack      String[] @default([])
+  headquarters   String?
+  employees      String?
+  funding        String?
+  founded        String?
+  threatLevel    String   @default("MEDIUM")
+  threatScore    Int      @default(50)
+  marketShare    String?
+  isDemo         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  events        CompetitiveEvent[]
+  sources       ResearchSource[]
+  researchRuns  ResearchRun[]
+  analysisRuns  IntelligenceAnalysisRun[]
+  movements     CompetitorMovement[]
+  threats       ThreatAssessment[]
+  opportunities OpportunityAssessment[]
+  signals       PredictiveSignal[]
+  recommendations StrategicRecommendationRecord[]
+  gapAnalyses   StrategicGapAnalysis[]
+  alerts        IntelligenceAlert[]
+
+  @@index([name])
+  @@index([industry])
+}
+
+model ResearchRun {
+  id                     String    @id @default(cuid())
+  competitorId           String
+  status                 String
+  provider               String?
+  topic                  String?
+  queriesExecuted        String[]  @default([])
+  startedAt              DateTime  @default(now())
+  completedAt            DateTime?
+  sourcesDiscovered      Int       @default(0)
+  unsafeSourcesRejected  Int       @default(0)
+  sourcesBlockedByRobots Int       @default(0)
+  pagesAttempted         Int       @default(0)
+  pagesFetched           Int       @default(0)
+  pagesInaccessible      Int       @default(0)
+  eventsExtracted        Int       @default(0)
+  eventsRejected         Int       @default(0)
+  duplicatesSkipped      Int       @default(0)
+  newEventsIndexed       Int       @default(0)
+  diagnosticMetadata     Json?
+
+  competitor   Competitor                @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  sources      ResearchSource[]
+  events       CompetitiveEvent[]
+  analysisRuns IntelligenceAnalysisRun[]
+
+  @@index([competitorId, startedAt(sort: Desc)])
+}
+
+model ResearchSource {
+  id                 String    @id @default(cuid())
+  competitorId       String
+  researchRunId      String?
+  url                String
+  normalizedUrl      String
+  title              String?
+  publisherDomain    String?
+  publicationDate    DateTime? @db.Date
+  accessStatus       String
+  evidenceQuality    String
+  robotsPolicyStatus String?
+  retrievedAt        DateTime  @default(now())
+  provenanceMetadata Json?
+
+  competitor  Competitor         @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  researchRun ResearchRun?       @relation(fields: [researchRunId], references: [id], onDelete: SetNull)
+  events      CompetitiveEvent[]
+
+  @@unique([competitorId, normalizedUrl])
+  @@index([competitorId, retrievedAt(sort: Desc)])
+  @@index([researchRunId])
+}
+
+model CompetitiveEvent {
+  id                    String    @id @default(cuid())
+  competitorId          String
+  sourceId              String?
+  researchRunId         String?
+  title                 String
+  normalizedTitle       String
+  description           String
+  category              String    @default("General")
+  eventDate             DateTime? @db.Date
+  publicationDate       DateTime? @db.Date
+  detectedAt            DateTime  @default(now())
+  severity              String    @default("MEDIUM")
+  impactScore           Int?
+  evidenceQuality       String?
+  extractionStatus      String?
+  confidence            Float?
+  evidenceExcerpt       String?
+  strategicImplications String?
+  tags                  String[]  @default([])
+  hindsightMemoryId     String?
+  hindsightSyncedAt     DateTime?
+  hindsightSyncStatus   String    @default("pending")
+  hindsightSyncError    String?
+  hindsightSyncAttempts Int       @default(0)
+  hindsightLastAttemptAt DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  competitor  Competitor      @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  source      ResearchSource? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  researchRun ResearchRun?    @relation(fields: [researchRunId], references: [id], onDelete: SetNull)
+
+  @@unique([competitorId, sourceId, normalizedTitle])
+  @@index([competitorId, normalizedTitle])
+  @@index([competitorId, detectedAt(sort: Desc)])
+  @@index([hindsightSyncStatus])
+  @@index([category])
+  @@index([sourceId])
+  @@index([researchRunId])
+}
+
+model IntelligenceAnalysisRun {
+  id                  String    @id @default(cuid())
+  competitorId        String
+  researchRunId       String?
+  objective           String
+  scope               String    @default("full")
+  forceFreshResearch  Boolean   @default(false)
+  status              String    @default("running")
+  provider            String?
+  warnings            String[]  @default([])
+  limitations         String[]  @default([])
+  supportingEventIds  String[]  @default([])
+  supportingSourceIds String[]  @default([])
+  finalReport         Json?
+  error               String?
+  startedAt           DateTime  @default(now())
+  completedAt         DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  competitor      Competitor             @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  researchRun     ResearchRun?           @relation(fields: [researchRunId], references: [id], onDelete: SetNull)
+  agentExecutions AgentExecutionRecord[]
+
+  @@index([competitorId, startedAt(sort: Desc)])
+  @@index([status])
+}
+
+model AgentExecutionRecord {
+  id                  String    @id @default(cuid())
+  analysisRunId       String
+  competitorId        String
+  agentName           String
+  executionOrder      Int       @default(0)
+  status              String
+  attemptCount        Int       @default(1)
+  durationMs          Int       @default(0)
+  supportingEventIds  String[]  @default([])
+  supportingSourceIds String[]  @default([])
+  evidenceReferences  Json?
+  structuredOutput    Json?
+  warnings            String[]  @default([])
+  limitations         String[]  @default([])
+  error               String?
+  startedAt           DateTime  @default(now())
+  completedAt         DateTime?
+
+  analysisRun IntelligenceAnalysisRun @relation(fields: [analysisRunId], references: [id], onDelete: Cascade)
+
+  @@index([analysisRunId, executionOrder])
+  @@index([competitorId, agentName])
+}
+
+model CompetitorMovement {
+  id                    String    @id @default(cuid())
+  competitorId          String
+  analysisRunId         String?
+  normalizedKey         String
+  category              String
+  description           String
+  previousState         String?
+  newState              String
+  firstDetectedAt       DateTime  @default(now())
+  occurrenceDate        DateTime? @db.Date
+  isNewlyDiscoveredOnly Boolean   @default(false)
+  supportingEventIds    String[]  @default([])
+  supportingSourceIds   String[]  @default([])
+  evidenceQuality       String?
+  strategicSignificance String?
+  whyItMatters          String
+  priorityScore         Float?
+  priorityBreakdown     Json?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, category, normalizedKey])
+  @@index([competitorId, firstDetectedAt(sort: Desc)])
+}
+
+model ThreatAssessment {
+  id                   String   @id @default(cuid())
+  competitorId         String
+  analysisRunId        String?
+  title                String
+  normalizedTitle      String
+  description          String
+  affectedTarget       String?
+  category             String   @default("General")
+  signalClassification String   @default("observed_threat")
+  likelihood           String   @default("Medium")
+  potentialImpact      String   @default("Medium")
+  urgency              String   @default("Medium")
+  severity             String   @default("MEDIUM")
+  confidenceLabel      String?
+  evidenceQuality      String?
+  explanation          String
+  monitoringActions    String[] @default([])
+  responseOptions      String[] @default([])
+  supportingEventIds   String[] @default([])
+  supportingSourceIds  String[] @default([])
+  priorityScore        Float?
+  priorityBreakdown    Json?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, normalizedTitle])
+  @@index([competitorId, priorityScore(sort: Desc)])
+}
+
+model OpportunityAssessment {
+  id                  String   @id @default(cuid())
+  competitorId        String
+  analysisRunId       String?
+  title               String
+  normalizedTitle     String
+  description         String
+  category            String   @default("General")
+  classification      String   @default("hypothesis")
+  targetSegment       String?
+  potentialValue      String?
+  feasibility         String   @default("Medium")
+  evidenceQuality     String?
+  assumptions         String[] @default([])
+  limitations         String[] @default([])
+  nextSteps           String[] @default([])
+  supportingEventIds  String[] @default([])
+  supportingSourceIds String[] @default([])
+  priorityScore       Float?
+  priorityBreakdown   Json?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, normalizedTitle])
+  @@index([competitorId, priorityScore(sort: Desc)])
+}
+
+model PredictiveSignal {
+  id                      String   @id @default(cuid())
+  competitorId            String
+  analysisRunId           String?
+  title                   String
+  normalizedTitle         String
+  description             String
+  signalStrength          String   @default("Early signal")
+  observedPattern         String
+  futureImplication       String
+  timeHorizon             String?
+  confidenceLevel         String   @default("Low")
+  alternativeExplanations String[] @default([])
+  assumptions             String[] @default([])
+  monitoringActions       String[] @default([])
+  supportingEventIds      String[] @default([])
+  supportingSourceIds     String[] @default([])
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, normalizedTitle])
+  @@index([competitorId, createdAt(sort: Desc)])
+}
+
+model StrategicRecommendationRecord {
+  id                       String   @id @default(cuid())
+  competitorId             String
+  analysisRunId            String?
+  title                    String
+  normalizedTitle          String
+  category                 String   @default("Competitive differentiation")
+  businessObjective        String
+  description              String
+  expectedBenefit          String?
+  potentialRisks           String[] @default([])
+  complexity               String   @default("Medium")
+  priority                 String   @default("MEDIUM")
+  nextSteps                String[] @default([])
+  assumptions              String[] @default([])
+  limitations              String[] @default([])
+  successIndicators        String[] @default([])
+  relatedThreatTitles      String[] @default([])
+  relatedOpportunityTitles String[] @default([])
+  supportingEventIds       String[] @default([])
+  supportingSourceIds      String[] @default([])
+  priorityScore            Float?
+  priorityBreakdown        Json?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, normalizedTitle])
+  @@index([competitorId, priorityScore(sort: Desc)])
+}
+
+model StrategicGapAnalysis {
+  id                       String   @id @default(cuid())
+  subjectCompetitorId      String
+  comparedCompetitorIds    String[] @default([])
+  analysisRunId            String?
+  dimensions               Json
+  comparativeStrengths     Json
+  comparativeWeaknesses    Json
+  differentiationAreas     Json
+  competitiveGaps          Json
+  researchGaps             String[] @default([])
+  improvementOpportunities Json
+  limitations              String[] @default([])
+  createdAt                DateTime @default(now())
+
+  subjectCompetitor Competitor @relation(fields: [subjectCompetitorId], references: [id], onDelete: Cascade)
+
+  @@index([subjectCompetitorId, createdAt(sort: Desc)])
+}
+
+model IntelligenceAlert {
+  id                  String    @id @default(cuid())
+  competitorId        String
+  researchRunId       String?
+  eventId             String?
+  dedupeKey           String
+  title               String
+  description         String
+  category            String    @default("General")
+  severity            String    @default("MEDIUM")
+  priorityScore       Float?
+  status              String    @default("new")
+  supportingEventIds  String[]  @default([])
+  supportingSourceIds String[]  @default([])
+  statusNote          String?
+  acknowledgedAt      DateTime?
+  dismissedAt         DateTime?
+  resolvedAt          DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  competitor Competitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+
+  @@unique([competitorId, dedupeKey])
+  @@index([competitorId, status, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+}
