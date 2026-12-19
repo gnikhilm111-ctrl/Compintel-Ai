@@ -130,17 +130,15 @@ export function parseRetryAfterMs(headers = null, message = '') {
   const retryAfterRaw = getHeaderCaseInsensitive(headers, 'retry-after');
   const resetTokensRaw = getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens');
   const resetRequestsRaw = getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests');
+  const msgMatch = String(message || '').match(/try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+)/i);
 
+  // Prefer explicit retry-after or per-request "try again in X" before full bucket reset headers
   const candidates = [
     parseDurationStringMs(retryAfterRaw),
+    msgMatch ? parseDurationStringMs(msgMatch[1]) : null,
     parseDurationStringMs(resetTokensRaw),
     parseDurationStringMs(resetRequestsRaw)
   ];
-
-  const msgMatch = String(message || '').match(/try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+)/i);
-  if (msgMatch) {
-    candidates.push(parseDurationStringMs(msgMatch[1]));
-  }
 
   for (const ms of candidates) {
     if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
@@ -156,11 +154,12 @@ export function parseRetryAfterMs(headers = null, message = '') {
  * expose actionable retryability & diagnostic categories without exposing secrets.
  */
 export function classifyGroqError(err) {
-  const status = Number(err?.status ?? err?.statusCode ?? err?.error?.status ?? 0) || null;
-  const code = err?.code || err?.error?.code || null;
-  const errorType = err?.type || err?.error?.type || null;
+  const status = Number(err?.status ?? err?.statusCode ?? err?.error?.status ?? err?.error?.error?.status ?? 0) || null;
+  const code = err?.code || err?.error?.code || err?.error?.error?.code || null;
+  const errorType = err?.type || err?.error?.type || err?.error?.error?.type || null;
   const name = err?.name || '';
   const msg = String(err?.message || '');
+  const msgWithoutUrls = msg.replace(/https?:\/\/\S+/gi, '');
   const headers = err?.headers || null;
 
   if (status === 401 || status === 403) {
@@ -176,9 +175,9 @@ export function classifyGroqError(err) {
   if (status === 429) {
     const codeAndType = `${code || ''} ${errorType || ''}`;
     const isPermanentQuotaCode = /insufficient_quota|billing_hard_limit|quota_exceeded/i.test(codeAndType);
-    const isHardBillingOrQuota = /exceeded your current quota|billing|insufficient_quota|credit.*balance|credit.*exhaust|payment.*required|subscription.*limit/i.test(msg);
-    const isDailyQuota = /tokens per day|requests per day|daily limit|\bTPD\b|\bRPD\b/i.test(msg);
-    const isTemporaryWindowMsg = /\b(TPM|RPM)\b|tokens per minute|requests per minute|rate_limit_exceeded|rate limit reached/i.test(`${codeAndType} ${msg}`);
+    const isHardBillingOrQuota = /exceeded your current quota|\bbilling\b|insufficient_quota|credit.*balance|credit.*exhaust|payment.*required|subscription.*limit/i.test(msgWithoutUrls);
+    const isDailyQuota = /tokens per day|requests per day|daily limit|\bTPD\b|\bRPD\b/i.test(msgWithoutUrls);
+    const isTemporaryWindowMsg = /\b(TPM|RPM)\b|tokens per minute|requests per minute|rate_limit_exceeded|rate limit reached/i.test(`${codeAndType} ${msgWithoutUrls}`);
 
     if (isPermanentQuotaCode || isHardBillingOrQuota || (isDailyQuota && !isTemporaryWindowMsg)) {
       return {

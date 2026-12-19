@@ -682,4 +682,29 @@ describe('Phase 7.5 Downstream Agent LLM Reliability & Diagnostics Tests', () =>
       client.chat.completions.create = origCreate;
     }
   });
+
+  // 14. Real Groq 429 TPM payload with nested error.error.code and console.groq.com/settings/billing URL
+  it('14. classifies Groq TPM 429 with console.groq.com/settings/billing upsell link as retryable rate_limit and honors retry-after over full reset', async () => {
+    const groqErr = Object.assign(
+      new Error('429 {"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, Used 5186, Requested 3122. Please try again in 2.31s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing","type":"tokens","code":"rate_limit_exceeded"}}'),
+      {
+        status: 429,
+        error: {
+          error: {
+            type: 'tokens',
+            code: 'rate_limit_exceeded'
+          }
+        },
+        headers: {
+          'retry-after': '3',
+          'x-ratelimit-reset-tokens': '38.894s'
+        }
+      }
+    );
+
+    const classified = classifyGroqError(groqErr);
+    assert.equal(classified.category, 'rate_limit');
+    assert.equal(classified.retryable, true);
+    assert.equal(classified.retryAfterMs, 3000);
+  });
 });
