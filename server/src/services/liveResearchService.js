@@ -587,6 +587,8 @@ export const liveResearchService = {
     }
 
     // Persist discovered source provenance cleanly in PostgreSQL before filtering/extraction
+    // (All external search/robots/page HTTP requests have already completed at this point)
+    checkAborted();
     await researchRepository.persistDiscoveredSources({
       competitorId: competitor.id,
       researchRunId: runRecord.id,
@@ -802,6 +804,7 @@ STRICT RULES:
     const skippedDuplicates = [];
 
     for (const evt of validatedEvents) {
+      checkAborted();
       const normUrl = normalizeUrlForDedupe(evt.sourceUrl);
       const normTitle = evt.title.toLowerCase().trim();
       const matchedSource = discoveredSourcesByUrl.get(normUrl) || null;
@@ -834,7 +837,13 @@ STRICT RULES:
             publicationDate: evt.publicationDate || matchedSource?.publishedDate,
             accessStatus: matchedSource?.accessStatus || 'fetched',
             evidenceQuality: evt.evidenceQuality,
-            robotsPolicyStatus: matchedSource?.robotsStatus || null
+            robotsPolicyStatus: matchedSource?.robotsStatus || null,
+            ...(matchedSource?.snippet ? {
+              provenanceMetadata: {
+                snippetAvailable: matchedSource.snippet.length >= 15,
+                snippet: matchedSource.snippet.slice(0, 600)
+              }
+            } : {})
           }
         });
 
@@ -882,7 +891,13 @@ STRICT RULES:
           publicationDate: evt.publicationDate || matchedSource?.publishedDate,
           accessStatus: matchedSource?.accessStatus || (evt.evidenceQuality === 'full_page' ? 'fetched' : 'snippet_only'),
           evidenceQuality: evt.evidenceQuality,
-          robotsPolicyStatus: matchedSource?.robotsStatus || null
+          robotsPolicyStatus: matchedSource?.robotsStatus || null,
+          ...(matchedSource?.snippet ? {
+            provenanceMetadata: {
+              snippetAvailable: matchedSource.snippet.length >= 15,
+              snippet: matchedSource.snippet.slice(0, 600)
+            }
+          } : {})
         }
       });
 
@@ -896,6 +911,7 @@ STRICT RULES:
 
     const status = partialErrors.length > 0 ? 'partial' : 'completed';
 
+    checkAborted();
     let createdAlerts = [];
     if (newIndexedEvents.length > 0) {
       createdAlerts = await alertEngineService.evaluateResearchRunEvents({

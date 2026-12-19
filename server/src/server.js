@@ -24,7 +24,7 @@ import { checkDatabaseHealth, disconnectDatabase } from './db/prismaClient.js';
 import { eventRepository } from './repositories/eventRepository.js';
 import { logger } from './utils/logger.js';
 import {
-  createCorsOptions,
+  createCorsOptionsDelegate,
   createRateLimiter,
   getConfiguredAdminKey,
   protectDebugEndpoint,
@@ -90,9 +90,40 @@ app.use((req, res, next) => {
   next();
 });
 
-// Security & Parsing Middleware
+// Security headers on all responses (HTML, static assets, and API)
 app.use(securityHeadersMiddleware);
-app.use(cors(createCorsOptions()));
+
+export function isClientServingEnabled() {
+  const enabledByEnv =
+    process.env.SERVE_CLIENT === 'true' ||
+    (process.env.NODE_ENV === 'production' && process.env.SERVE_CLIENT !== 'false');
+  return enabledByEnv && fs.existsSync(CLIENT_INDEX_HTML);
+}
+
+// Serve built React SPA static assets publicly BEFORE API CORS/auth/rate-limit middleware
+// so browser <script type="module" crossorigin> and <link rel="stylesheet" crossorigin>
+// requests never fail with 403 CORS errors.
+const staticClientMiddleware = express.static(CLIENT_DIST_DIR, { maxAge: '1h', index: false });
+app.use((req, res, next) => {
+  if (!isClientServingEnabled() || req.path.startsWith('/api')) {
+    return next();
+  }
+  return staticClientMiddleware(req, res, next);
+});
+
+// Return genuine 404 for missing files under /assets/* instead of falling through to SPA index.html
+app.use('/assets', (req, res, next) => {
+  if (!isClientServingEnabled()) return next();
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  return res.status(404).json({
+    success: false,
+    error: `Static asset '/assets${req.path}' not found.`,
+    requestId: req.requestId
+  });
+});
+
+// API CORS & JSON Body Parsing (CORS allows same-origin and explicit ALLOWED_ORIGINS only)
+app.use('/api', cors(createCorsOptionsDelegate()));
 app.use(express.json({ limit: '100kb' }));
 
 // Readiness Probe Endpoint (exempt from general API rate limit so orchestrator probes never receive 429)
@@ -200,19 +231,11 @@ app.use('/api', (req, res) => {
   });
 });
 
-// Optional built React SPA static serving when unified deployment is enabled
-const shouldServeClient = (
-  process.env.SERVE_CLIENT === 'true' ||
-  (process.env.NODE_ENV === 'production' && process.env.SERVE_CLIENT !== 'false')
-) && fs.existsSync(CLIENT_INDEX_HTML);
-
-if (shouldServeClient) {
-  app.use(express.static(CLIENT_DIST_DIR, { maxAge: '1h', index: false }));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api')) return next();
-    return res.sendFile(CLIENT_INDEX_HTML);
-  });
-}
+// Optional built React SPA HTML fallback for client-side routes when unified deployment is enabled
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api') || !isClientServingEnabled()) return next();
+  return res.sendFile(CLIENT_INDEX_HTML);
+});
 
 // Error handling middleware (handles CORS errors, JSON parse errors, and unhandled exceptions)
 app.use((err, req, res, next) => {
@@ -253,7 +276,7 @@ if (__filename === entryFile) {
     logger.info(`=================================================`);
     logger.info(`CompIntel AI Backend Server listening on port ${PORT} (env=${startupCheck.mode})`);
     logger.info(`Health Check: http://localhost:${PORT}/api/health | Readiness: /api/ready`);
-    if (shouldServeClient) {
+    if (isClientServingEnabled()) {
       logger.info(`Serving built React SPA from ${CLIENT_DIST_DIR}`);
     }
     logger.info(`=================================================`);

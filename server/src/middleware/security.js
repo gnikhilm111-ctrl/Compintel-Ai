@@ -125,19 +125,38 @@ export function validateProductionStartupConfig(env = process.env, { hasBuiltCli
 }
 
 /**
- * Strict CORS options denying unknown browser origins.
+ * Derives the effective origin of the current HTTP request (honoring X-Forwarded-Proto/Host
+ * only when Express trust proxy is enabled) so same-origin browser requests succeed cleanly
+ * without requiring redundant ALLOWED_ORIGINS duplication in unified deployments.
+ */
+export function getRequestOrigin(req) {
+  if (!req) return null;
+  const host = typeof req.get === 'function' ? req.get('host') : req.headers?.host;
+  if (!host || typeof host !== 'string' || !host.trim()) return null;
+  const proto = req.protocol || (req.secure ? 'https' : 'http');
+  return `${proto}://${host.trim()}`.toLowerCase().replace(/\/$/, '');
+}
+
+/**
+ * Strict CORS options denying unknown cross-origin browser requests while permitting
+ * non-browser requests, explicit ALLOWED_ORIGINS entries, and verified same-origin requests.
  * Kept strictly separate from authentication/authorization.
  */
-export function createCorsOptions() {
+export function createCorsOptions(req = null) {
+  const requestOrigin = getRequestOrigin(req);
+
   return {
     origin(origin, callback) {
-      // Allow non-browser / same-origin requests without an Origin header
+      // Allow non-browser requests without an Origin header
       if (!origin) {
         return callback(null, true);
       }
-      const normalizedOrigin = origin.trim().replace(/\/$/, '');
+      const normalizedOrigin = origin.trim().replace(/\/$/, '').toLowerCase();
+      if (requestOrigin && normalizedOrigin === requestOrigin) {
+        return callback(null, true);
+      }
       const allowed = getAllowedOrigins();
-      if (allowed.includes(normalizedOrigin)) {
+      if (allowed.some((entry) => entry.toLowerCase() === normalizedOrigin)) {
         return callback(null, true);
       }
       const err = new Error(`CORS policy blocked origin '${origin}'.`);
@@ -147,6 +166,15 @@ export function createCorsOptions() {
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key', 'x-csrf-token', 'x-request-id']
+  };
+}
+
+/**
+ * Request-aware CORS delegate for Express `cors(...)` middleware.
+ */
+export function createCorsOptionsDelegate() {
+  return (req, callback) => {
+    callback(null, createCorsOptions(req));
   };
 }
 

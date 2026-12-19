@@ -4,7 +4,13 @@
  * predictive signals, recommendations, gap analyses, and alerts.
  */
 
-import { getPrismaClient, wrapDatabaseError } from '../db/prismaClient.js';
+import {
+  getPrismaClient,
+  isTransactionClient,
+  assertTransactionActive,
+  runBatchTransaction,
+  wrapDatabaseError
+} from '../db/prismaClient.js';
 import { isValidIsoDate } from '../utils/validation.js';
 
 function normalizeKey(str) {
@@ -22,25 +28,54 @@ function toDateOnlyOrNull(isoStr) {
 
 export const ALLOWED_ALERT_STATUSES = ['new', 'acknowledged', 'dismissed', 'resolved'];
 
-/**
- * Performs race-safe upsert for Phase 5 strategic entities inside an open Prisma transaction:
- * uses existing record to merge supportingEventIds/supportingSourceIds when already present,
- * and falls back to Prisma atomic `upsert` when creating so concurrent transactions never fail with P2002.
- */
-async function upsertStrategicRecordTx(txDelegate, whereUnique, createData, buildUpdateData) {
-  const existing = await txDelegate.findUnique({ where: whereUnique });
-  if (existing) {
-    return txDelegate.update({
-      where: { id: existing.id },
-      data: buildUpdateData(existing)
-    });
+function dedupeItemsByKey(items, getKey) {
+  const byKey = new Map();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const key = getKey(item);
+    if (!key) continue;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, {
+        ...item,
+        supportingEventIds: mergeIdUnion([], item.supportingEventIds),
+        supportingSourceIds: mergeIdUnion([], item.supportingSourceIds)
+      });
+    } else {
+      byKey.set(key, {
+        ...prev,
+        ...item,
+        supportingEventIds: mergeIdUnion(prev.supportingEventIds, item.supportingEventIds),
+        supportingSourceIds: mergeIdUnion(prev.supportingSourceIds, item.supportingSourceIds)
+      });
+    }
   }
+  return Array.from(byKey.entries());
+}
 
-  return txDelegate.upsert({
-    where: whereUnique,
-    create: createData,
-    update: buildUpdateData(createData)
-  });
+const strategicWriteQueues = new Map();
+
+async function withCompetitorStrategicWriteLock(competitorId, fn) {
+  const prev = strategicWriteQueues.get(competitorId) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const tail = prev.then(() => gate, () => gate);
+  strategicWriteQueues.set(competitorId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (strategicWriteQueues.get(competitorId) === tail) {
+      strategicWriteQueues.delete(competitorId);
+    }
+  }
+}
+
+function hasAllIds(actualIds = [], requiredIds = []) {
+  if (!Array.isArray(requiredIds) || requiredIds.length === 0) return true;
+  const set = new Set(Array.isArray(actualIds) ? actualIds : []);
+  return requiredIds.every((id) => set.has(id));
 }
 
 export const strategicRepository = {
@@ -51,257 +86,453 @@ export const strategicRepository = {
     threats = [],
     opportunities = [],
     predictiveSignals = [],
-    recommendations = []
+    recommendations = [],
+    db = null
   }) {
     try {
-      const prisma = getPrismaClient();
+      const target = db || getPrismaClient();
+      assertTransactionActive(target);
 
-      return await prisma.$transaction(async (tx) => {
-        const savedMovements = [];
-        for (const m of movements) {
-          const normKey = normalizeKey(m.newState || m.description || m.category);
-          if (!normKey) continue;
-          const cat = m.category || 'General';
-          savedMovements.push(await upsertStrategicRecordTx(
-            tx.competitorMovement,
-            {
-              competitorId_category_normalizedKey: {
-                competitorId,
-                category: cat,
-                normalizedKey: normKey
-              }
-            },
-            {
-              competitorId,
-              analysisRunId,
-              normalizedKey: normKey,
-              category: cat,
-              description: m.description,
-              previousState: m.previousState || null,
-              newState: m.newState || m.description,
-              occurrenceDate: toDateOnlyOrNull(m.occurrenceDate),
-              isNewlyDiscoveredOnly: Boolean(m.isNewlyDiscoveredOnly),
-              supportingEventIds: mergeIdUnion([], m.supportingEventIds),
-              supportingSourceIds: mergeIdUnion([], m.supportingSourceIds),
-              evidenceQuality: m.evidenceQuality || null,
-              strategicSignificance: m.strategicSignificance || null,
-              whyItMatters: m.whyItMatters || m.description,
-              priorityScore: typeof m.priorityScore === 'number' ? m.priorityScore : null,
-              priorityBreakdown: m.priorityBreakdown ?? null
-            },
-            (existing) => ({
-              analysisRunId,
-              supportingEventIds: mergeIdUnion(existing.supportingEventIds, m.supportingEventIds),
-              supportingSourceIds: mergeIdUnion(existing.supportingSourceIds, m.supportingSourceIds),
-              previousState: m.previousState ?? existing.previousState,
-              evidenceQuality: m.evidenceQuality || existing.evidenceQuality,
-              strategicSignificance: m.strategicSignificance || existing.strategicSignificance,
-              whyItMatters: m.whyItMatters || existing.whyItMatters,
-              priorityScore: m.priorityScore ?? existing.priorityScore,
-              priorityBreakdown: m.priorityBreakdown ?? existing.priorityBreakdown
-            })
-          ));
-        }
-
-        const savedThreats = [];
-        for (const t of threats) {
-          const normTitle = normalizeKey(t.title);
-          if (!normTitle) continue;
-          savedThreats.push(await upsertStrategicRecordTx(
-            tx.threatAssessment,
-            { competitorId_normalizedTitle: { competitorId, normalizedTitle: normTitle } },
-            {
-              competitorId,
-              analysisRunId,
-              title: t.title,
-              normalizedTitle: normTitle,
-              description: t.rationale || t.description || t.title,
-              affectedTarget: t.affectedTarget || competitorId,
-              category: t.category || 'General',
-              signalClassification: t.signalClassification || 'observed_threat',
-              likelihood: t.likelihood || 'Medium',
-              potentialImpact: t.potentialImpact || 'Medium',
-              urgency: t.urgency || 'Medium',
-              severity: t.severity || 'MEDIUM',
-              confidenceLabel: t.confidenceLabel || null,
-              evidenceQuality: t.evidenceQuality || null,
-              explanation: t.explanation || t.rationale || t.title,
-              monitoringActions: Array.isArray(t.monitoringActions) ? t.monitoringActions : [],
-              responseOptions: Array.isArray(t.responseOptions) ? t.responseOptions : [],
-              supportingEventIds: mergeIdUnion([], t.supportingEventIds),
-              supportingSourceIds: mergeIdUnion([], t.supportingSourceIds),
-              priorityScore: typeof t.priorityScore === 'number' ? t.priorityScore : null,
-              priorityBreakdown: t.priorityBreakdown ?? null
-            },
-            (existing) => ({
-              analysisRunId,
-              description: t.rationale || t.description || existing.description,
-              signalClassification: t.signalClassification || existing.signalClassification,
-              likelihood: t.likelihood || existing.likelihood,
-              potentialImpact: t.potentialImpact || existing.potentialImpact,
-              urgency: t.urgency || existing.urgency,
-              severity: t.severity || existing.severity,
-              confidenceLabel: t.confidenceLabel || existing.confidenceLabel,
-              evidenceQuality: t.evidenceQuality || existing.evidenceQuality,
-              explanation: t.explanation || t.rationale || existing.explanation,
-              monitoringActions: t.monitoringActions?.length ? t.monitoringActions : existing.monitoringActions,
-              responseOptions: t.responseOptions?.length ? t.responseOptions : existing.responseOptions,
-              supportingEventIds: mergeIdUnion(existing.supportingEventIds, t.supportingEventIds),
-              supportingSourceIds: mergeIdUnion(existing.supportingSourceIds, t.supportingSourceIds),
-              priorityScore: t.priorityScore ?? existing.priorityScore,
-              priorityBreakdown: t.priorityBreakdown ?? existing.priorityBreakdown
-            })
-          ));
-        }
-
-        const savedOpportunities = [];
-        for (const o of opportunities) {
-          const normTitle = normalizeKey(o.title);
-          if (!normTitle) continue;
-          savedOpportunities.push(await upsertStrategicRecordTx(
-            tx.opportunityAssessment,
-            { competitorId_normalizedTitle: { competitorId, normalizedTitle: normTitle } },
-            {
-              competitorId,
-              analysisRunId,
-              title: o.title,
-              normalizedTitle: normTitle,
-              description: o.rationale || o.description || o.title,
-              category: o.category || 'Market gap',
-              classification: o.classification || 'hypothesis',
-              targetSegment: o.targetSegment || null,
-              potentialValue: o.potentialValue || null,
-              feasibility: o.feasibility || 'Medium',
-              evidenceQuality: o.evidenceQuality || null,
-              assumptions: Array.isArray(o.assumptions) ? o.assumptions : [],
-              limitations: Array.isArray(o.limitations) ? o.limitations : [],
-              nextSteps: Array.isArray(o.nextSteps) ? o.nextSteps : [],
-              supportingEventIds: mergeIdUnion([], o.supportingEventIds),
-              supportingSourceIds: mergeIdUnion([], o.supportingSourceIds),
-              priorityScore: typeof o.priorityScore === 'number' ? o.priorityScore : null,
-              priorityBreakdown: o.priorityBreakdown ?? null
-            },
-            (existing) => ({
-              analysisRunId,
-              description: o.rationale || o.description || existing.description,
-              classification: o.classification || existing.classification,
-              targetSegment: o.targetSegment || existing.targetSegment,
-              potentialValue: o.potentialValue || existing.potentialValue,
-              feasibility: o.feasibility || existing.feasibility,
-              evidenceQuality: o.evidenceQuality || existing.evidenceQuality,
-              assumptions: o.assumptions?.length ? o.assumptions : existing.assumptions,
-              limitations: o.limitations?.length ? o.limitations : existing.limitations,
-              nextSteps: o.nextSteps?.length ? o.nextSteps : existing.nextSteps,
-              supportingEventIds: mergeIdUnion(existing.supportingEventIds, o.supportingEventIds),
-              supportingSourceIds: mergeIdUnion(existing.supportingSourceIds, o.supportingSourceIds),
-              priorityScore: o.priorityScore ?? existing.priorityScore,
-              priorityBreakdown: o.priorityBreakdown ?? existing.priorityBreakdown
-            })
-          ));
-        }
-
-        const savedSignals = [];
-        for (const s of predictiveSignals) {
-          const normTitle = normalizeKey(s.title || s.observedPattern);
-          if (!normTitle) continue;
-          savedSignals.push(await upsertStrategicRecordTx(
-            tx.predictiveSignal,
-            { competitorId_normalizedTitle: { competitorId, normalizedTitle: normTitle } },
-            {
-              competitorId,
-              analysisRunId,
-              title: s.title || s.observedPattern,
-              normalizedTitle: normTitle,
-              description: s.description,
-              signalStrength: s.signalStrength || 'Early signal',
-              observedPattern: s.observedPattern,
-              futureImplication: s.futureImplication,
-              timeHorizon: s.timeHorizon || null,
-              confidenceLevel: s.confidenceLevel || 'Low',
-              alternativeExplanations: Array.isArray(s.alternativeExplanations) ? s.alternativeExplanations : [],
-              assumptions: Array.isArray(s.assumptions) ? s.assumptions : [],
-              monitoringActions: Array.isArray(s.monitoringActions) ? s.monitoringActions : [],
-              supportingEventIds: mergeIdUnion([], s.supportingEventIds),
-              supportingSourceIds: mergeIdUnion([], s.supportingSourceIds)
-            },
-            (existing) => ({
-              analysisRunId,
-              description: s.description || existing.description,
-              signalStrength: s.signalStrength || existing.signalStrength,
-              observedPattern: s.observedPattern || existing.observedPattern,
-              futureImplication: s.futureImplication || existing.futureImplication,
-              timeHorizon: s.timeHorizon ?? existing.timeHorizon,
-              confidenceLevel: s.confidenceLevel || existing.confidenceLevel,
-              alternativeExplanations: s.alternativeExplanations?.length ? s.alternativeExplanations : existing.alternativeExplanations,
-              assumptions: s.assumptions?.length ? s.assumptions : existing.assumptions,
-              monitoringActions: s.monitoringActions?.length ? s.monitoringActions : existing.monitoringActions,
-              supportingEventIds: mergeIdUnion(existing.supportingEventIds, s.supportingEventIds),
-              supportingSourceIds: mergeIdUnion(existing.supportingSourceIds, s.supportingSourceIds)
-            })
-          ));
-        }
-
-        const savedRecs = [];
-        for (const r of recommendations) {
-          const normTitle = normalizeKey(r.title);
-          if (!normTitle) continue;
-          savedRecs.push(await upsertStrategicRecordTx(
-            tx.strategicRecommendationRecord,
-            { competitorId_normalizedTitle: { competitorId, normalizedTitle: normTitle } },
-            {
-              competitorId,
-              analysisRunId,
-              title: r.title,
-              normalizedTitle: normTitle,
-              category: r.category || 'Competitive differentiation',
-              businessObjective: r.businessObjective || r.relevance || r.rationale || r.title,
-              description: r.action || r.description || r.rationale,
-              expectedBenefit: r.expectedBenefit || null,
-              potentialRisks: Array.isArray(r.potentialRisks) ? r.potentialRisks : [],
-              complexity: r.complexity || 'Medium',
-              priority: r.priority || 'MEDIUM',
-              nextSteps: Array.isArray(r.nextSteps) ? r.nextSteps : [],
-              assumptions: Array.isArray(r.assumptions) ? r.assumptions : [],
-              limitations: Array.isArray(r.limitations) ? r.limitations : [],
-              successIndicators: Array.isArray(r.successIndicators) ? r.successIndicators : [],
-              relatedThreatTitles: Array.isArray(r.relatedThreatTitles) ? r.relatedThreatTitles : [],
-              relatedOpportunityTitles: Array.isArray(r.relatedOpportunityTitles) ? r.relatedOpportunityTitles : [],
-              supportingEventIds: mergeIdUnion([], r.supportingEventIds),
-              supportingSourceIds: mergeIdUnion([], r.supportingSourceIds),
-              priorityScore: typeof r.priorityScore === 'number' ? r.priorityScore : null,
-              priorityBreakdown: r.priorityBreakdown ?? null
-            },
-            (existing) => ({
-              analysisRunId,
-              category: r.category || existing.category,
-              businessObjective: r.businessObjective || existing.businessObjective,
-              description: r.action || r.description || existing.description,
-              expectedBenefit: r.expectedBenefit || existing.expectedBenefit,
-              potentialRisks: r.potentialRisks?.length ? r.potentialRisks : existing.potentialRisks,
-              complexity: r.complexity || existing.complexity,
-              priority: r.priority || existing.priority,
-              nextSteps: r.nextSteps?.length ? r.nextSteps : existing.nextSteps,
-              assumptions: r.assumptions?.length ? r.assumptions : existing.assumptions,
-              limitations: r.limitations?.length ? r.limitations : existing.limitations,
-              successIndicators: r.successIndicators?.length ? r.successIndicators : existing.successIndicators,
-              relatedThreatTitles: r.relatedThreatTitles?.length ? r.relatedThreatTitles : existing.relatedThreatTitles,
-              relatedOpportunityTitles: r.relatedOpportunityTitles?.length ? r.relatedOpportunityTitles : existing.relatedOpportunityTitles,
-              supportingEventIds: mergeIdUnion(existing.supportingEventIds, r.supportingEventIds),
-              supportingSourceIds: mergeIdUnion(existing.supportingSourceIds, r.supportingSourceIds),
-              priorityScore: r.priorityScore ?? existing.priorityScore,
-              priorityBreakdown: r.priorityBreakdown ?? existing.priorityBreakdown
-            })
-          ));
-        }
-
-        return {
-          movements: savedMovements,
-          threats: savedThreats,
-          opportunities: savedOpportunities,
-          predictiveSignals: savedSignals,
-          recommendations: savedRecs
-        };
+      const dedupedMovements = dedupeItemsByKey(movements, (m) => {
+        const normKey = normalizeKey(m.newState || m.description || m.category);
+        if (!normKey) return null;
+        return `${m.category || 'General'}::${normKey}`;
       });
+      const dedupedThreats = dedupeItemsByKey(threats, (t) => normalizeKey(t.title));
+      const dedupedOpportunities = dedupeItemsByKey(opportunities, (o) => normalizeKey(o.title));
+      const dedupedSignals = dedupeItemsByKey(predictiveSignals, (s) => normalizeKey(s.title || s.observedPattern));
+      const dedupedRecs = dedupeItemsByKey(recommendations, (r) => normalizeKey(r.title));
+
+      if (
+        dedupedMovements.length === 0 &&
+        dedupedThreats.length === 0 &&
+        dedupedOpportunities.length === 0 &&
+        dedupedSignals.length === 0 &&
+        dedupedRecs.length === 0
+      ) {
+        return {
+          movements: [],
+          threats: [],
+          opportunities: [],
+          predictiveSignals: [],
+          recommendations: []
+        };
+      }
+
+      const movementKeys = Array.from(new Set(dedupedMovements.map(([, m]) => normalizeKey(m.newState || m.description || m.category))));
+      const threatKeys = dedupedThreats.map(([k]) => k);
+      const oppKeys = dedupedOpportunities.map(([k]) => k);
+      const signalKeys = dedupedSignals.map(([k]) => k);
+      const recKeys = dedupedRecs.map(([k]) => k);
+
+      const fetchExistingMovements = (client) => movementKeys.length
+        ? client.competitorMovement.findMany({ where: { competitorId, normalizedKey: { in: movementKeys } } })
+        : Promise.resolve([]);
+      const fetchExistingThreats = (client) => threatKeys.length
+        ? client.threatAssessment.findMany({ where: { competitorId, normalizedTitle: { in: threatKeys } } })
+        : Promise.resolve([]);
+      const fetchExistingOpps = (client) => oppKeys.length
+        ? client.opportunityAssessment.findMany({ where: { competitorId, normalizedTitle: { in: oppKeys } } })
+        : Promise.resolve([]);
+      const fetchExistingSignals = (client) => signalKeys.length
+        ? client.predictiveSignal.findMany({ where: { competitorId, normalizedTitle: { in: signalKeys } } })
+        : Promise.resolve([]);
+      const fetchExistingRecs = (client) => recKeys.length
+        ? client.strategicRecommendationRecord.findMany({ where: { competitorId, normalizedTitle: { in: recKeys } } })
+        : Promise.resolve([]);
+
+      const executeStrategicPass = async () => {
+        const maxAttempts = isTransactionClient(target) ? 1 : 2;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          let existingMovements;
+          let existingThreats;
+          let existingOpps;
+          let existingSignals;
+          let existingRecs;
+
+          // Never run concurrent Promise.all queries sharing a single interactive transaction client
+          if (isTransactionClient(target)) {
+            existingMovements = await fetchExistingMovements(target);
+            existingThreats = await fetchExistingThreats(target);
+            existingOpps = await fetchExistingOpps(target);
+            existingSignals = await fetchExistingSignals(target);
+            existingRecs = await fetchExistingRecs(target);
+          } else {
+            [existingMovements, existingThreats, existingOpps, existingSignals, existingRecs] = await Promise.all([
+              fetchExistingMovements(target),
+              fetchExistingThreats(target),
+              fetchExistingOpps(target),
+              fetchExistingSignals(target),
+              fetchExistingRecs(target)
+            ]);
+          }
+
+          const existingMovementMap = new Map(existingMovements.map((r) => [`${r.category}::${r.normalizedKey}`, r]));
+          const existingThreatMap = new Map(existingThreats.map((r) => [r.normalizedTitle, r]));
+          const existingOppMap = new Map(existingOpps.map((r) => [r.normalizedTitle, r]));
+          const existingSignalMap = new Map(existingSignals.map((r) => [r.normalizedTitle, r]));
+          const existingRecMap = new Map(existingRecs.map((r) => [r.normalizedTitle, r]));
+
+          const stepFactories = [];
+
+          const buildModelSteps = (dedupedEntries, existingMap, delegateName, fetchFn, buildPayloads) => {
+            if (dedupedEntries.length === 0) return;
+            const toCreate = [];
+            const toUpdate = [];
+            for (const [key, item] of dedupedEntries) {
+              const existing = existingMap.get(key);
+              const { createData, updateData } = buildPayloads(key, item, existing, attempt > 1);
+              if (!existing) {
+                toCreate.push(createData);
+              } else {
+                toUpdate.push({ id: existing.id, updatedAt: existing.updatedAt, updateData });
+              }
+            }
+            if (toCreate.length > 0) {
+              stepFactories.push((client) => client[delegateName].createMany({ data: toCreate, skipDuplicates: true }));
+            }
+            for (const u of toUpdate) {
+              stepFactories.push((client) => client[delegateName].update({
+                where: { id: u.id, updatedAt: u.updatedAt },
+                data: u.updateData
+              }));
+            }
+            stepFactories.push((client) => fetchFn(client));
+          };
+
+          buildModelSteps(
+            dedupedMovements,
+            existingMovementMap,
+            'competitorMovement',
+            fetchExistingMovements,
+            (_key, m, existing, isConcurrentReconcile) => {
+              const cat = m.category || 'General';
+              const normKey = normalizeKey(m.newState || m.description || m.category);
+              const createData = {
+                competitorId,
+                analysisRunId,
+                normalizedKey: normKey,
+                category: cat,
+                description: m.description,
+                previousState: m.previousState || null,
+                newState: m.newState || m.description,
+                occurrenceDate: toDateOnlyOrNull(m.occurrenceDate),
+                isNewlyDiscoveredOnly: Boolean(m.isNewlyDiscoveredOnly),
+                supportingEventIds: mergeIdUnion([], m.supportingEventIds),
+                supportingSourceIds: mergeIdUnion([], m.supportingSourceIds),
+                evidenceQuality: m.evidenceQuality || null,
+                strategicSignificance: m.strategicSignificance || null,
+                whyItMatters: m.whyItMatters || m.description,
+                priorityScore: typeof m.priorityScore === 'number' ? m.priorityScore : null,
+                ...(m.priorityBreakdown != null ? { priorityBreakdown: m.priorityBreakdown } : {})
+              };
+              const base = existing || createData;
+              const updateData = isConcurrentReconcile
+                ? {
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, m.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, m.supportingSourceIds),
+                    previousState: base.previousState ?? m.previousState ?? null
+                  }
+                : {
+                    analysisRunId,
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, m.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, m.supportingSourceIds),
+                    previousState: m.previousState ?? base.previousState,
+                    evidenceQuality: m.evidenceQuality || base.evidenceQuality,
+                    strategicSignificance: m.strategicSignificance || base.strategicSignificance,
+                    whyItMatters: m.whyItMatters || base.whyItMatters,
+                    priorityScore: m.priorityScore ?? base.priorityScore,
+                    ...(m.priorityBreakdown !== undefined ? { priorityBreakdown: m.priorityBreakdown ?? base.priorityBreakdown } : {})
+                  };
+              return { createData, updateData };
+            }
+          );
+
+          buildModelSteps(
+            dedupedThreats,
+            existingThreatMap,
+            'threatAssessment',
+            fetchExistingThreats,
+            (normTitle, t, existing, isConcurrentReconcile) => {
+              const createData = {
+                competitorId,
+                analysisRunId,
+                title: t.title,
+                normalizedTitle: normTitle,
+                description: t.rationale || t.description || t.title,
+                affectedTarget: t.affectedTarget || competitorId,
+                category: t.category || 'General',
+                signalClassification: t.signalClassification || 'observed_threat',
+                likelihood: t.likelihood || 'Medium',
+                potentialImpact: t.potentialImpact || 'Medium',
+                urgency: t.urgency || 'Medium',
+                severity: t.severity || 'MEDIUM',
+                confidenceLabel: t.confidenceLabel || null,
+                evidenceQuality: t.evidenceQuality || null,
+                explanation: t.explanation || t.rationale || t.title,
+                monitoringActions: Array.isArray(t.monitoringActions) ? t.monitoringActions : [],
+                responseOptions: Array.isArray(t.responseOptions) ? t.responseOptions : [],
+                supportingEventIds: mergeIdUnion([], t.supportingEventIds),
+                supportingSourceIds: mergeIdUnion([], t.supportingSourceIds),
+                priorityScore: typeof t.priorityScore === 'number' ? t.priorityScore : null,
+                ...(t.priorityBreakdown != null ? { priorityBreakdown: t.priorityBreakdown } : {})
+              };
+              const base = existing || createData;
+              const updateData = isConcurrentReconcile
+                ? {
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, t.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, t.supportingSourceIds)
+                  }
+                : {
+                    analysisRunId,
+                    description: t.rationale || t.description || base.description,
+                    signalClassification: t.signalClassification || base.signalClassification,
+                    likelihood: t.likelihood || base.likelihood,
+                    potentialImpact: t.potentialImpact || base.potentialImpact,
+                    urgency: t.urgency || base.urgency,
+                    severity: t.severity || base.severity,
+                    confidenceLabel: t.confidenceLabel || base.confidenceLabel,
+                    evidenceQuality: t.evidenceQuality || base.evidenceQuality,
+                    explanation: t.explanation || t.rationale || base.explanation,
+                    monitoringActions: t.monitoringActions?.length ? t.monitoringActions : base.monitoringActions,
+                    responseOptions: t.responseOptions?.length ? t.responseOptions : base.responseOptions,
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, t.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, t.supportingSourceIds),
+                    priorityScore: t.priorityScore ?? base.priorityScore,
+                    ...(t.priorityBreakdown !== undefined ? { priorityBreakdown: t.priorityBreakdown ?? base.priorityBreakdown } : {})
+                  };
+              return { createData, updateData };
+            }
+          );
+
+          buildModelSteps(
+            dedupedOpportunities,
+            existingOppMap,
+            'opportunityAssessment',
+            fetchExistingOpps,
+            (normTitle, o, existing, isConcurrentReconcile) => {
+              const createData = {
+                competitorId,
+                analysisRunId,
+                title: o.title,
+                normalizedTitle: normTitle,
+                description: o.rationale || o.description || o.title,
+                category: o.category || 'Market gap',
+                classification: o.classification || 'hypothesis',
+                targetSegment: o.targetSegment || null,
+                potentialValue: o.potentialValue || null,
+                feasibility: o.feasibility || 'Medium',
+                evidenceQuality: o.evidenceQuality || null,
+                assumptions: Array.isArray(o.assumptions) ? o.assumptions : [],
+                limitations: Array.isArray(o.limitations) ? o.limitations : [],
+                nextSteps: Array.isArray(o.nextSteps) ? o.nextSteps : [],
+                supportingEventIds: mergeIdUnion([], o.supportingEventIds),
+                supportingSourceIds: mergeIdUnion([], o.supportingSourceIds),
+                priorityScore: typeof o.priorityScore === 'number' ? o.priorityScore : null,
+                ...(o.priorityBreakdown != null ? { priorityBreakdown: o.priorityBreakdown } : {})
+              };
+              const base = existing || createData;
+              const updateData = isConcurrentReconcile
+                ? {
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, o.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, o.supportingSourceIds)
+                  }
+                : {
+                    analysisRunId,
+                    description: o.rationale || o.description || base.description,
+                    classification: o.classification || base.classification,
+                    targetSegment: o.targetSegment || base.targetSegment,
+                    potentialValue: o.potentialValue || base.potentialValue,
+                    feasibility: o.feasibility || base.feasibility,
+                    evidenceQuality: o.evidenceQuality || base.evidenceQuality,
+                    assumptions: o.assumptions?.length ? o.assumptions : base.assumptions,
+                    limitations: o.limitations?.length ? o.limitations : base.limitations,
+                    nextSteps: o.nextSteps?.length ? o.nextSteps : base.nextSteps,
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, o.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, o.supportingSourceIds),
+                    priorityScore: o.priorityScore ?? base.priorityScore,
+                    ...(o.priorityBreakdown !== undefined ? { priorityBreakdown: o.priorityBreakdown ?? base.priorityBreakdown } : {})
+                  };
+              return { createData, updateData };
+            }
+          );
+
+          buildModelSteps(
+            dedupedSignals,
+            existingSignalMap,
+            'predictiveSignal',
+            fetchExistingSignals,
+            (normTitle, s, existing, isConcurrentReconcile) => {
+              const createData = {
+                competitorId,
+                analysisRunId,
+                title: s.title || s.observedPattern,
+                normalizedTitle: normTitle,
+                description: s.description,
+                signalStrength: s.signalStrength || 'Early signal',
+                observedPattern: s.observedPattern,
+                futureImplication: s.futureImplication,
+                timeHorizon: s.timeHorizon || null,
+                confidenceLevel: s.confidenceLevel || 'Low',
+                alternativeExplanations: Array.isArray(s.alternativeExplanations) ? s.alternativeExplanations : [],
+                assumptions: Array.isArray(s.assumptions) ? s.assumptions : [],
+                monitoringActions: Array.isArray(s.monitoringActions) ? s.monitoringActions : [],
+                supportingEventIds: mergeIdUnion([], s.supportingEventIds),
+                supportingSourceIds: mergeIdUnion([], s.supportingSourceIds)
+              };
+              const base = existing || createData;
+              const updateData = isConcurrentReconcile
+                ? {
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, s.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, s.supportingSourceIds)
+                  }
+                : {
+                    analysisRunId,
+                    description: s.description || base.description,
+                    signalStrength: s.signalStrength || base.signalStrength,
+                    observedPattern: s.observedPattern || base.observedPattern,
+                    futureImplication: s.futureImplication || base.futureImplication,
+                    timeHorizon: s.timeHorizon ?? base.timeHorizon,
+                    confidenceLevel: s.confidenceLevel || base.confidenceLevel,
+                    alternativeExplanations: s.alternativeExplanations?.length ? s.alternativeExplanations : base.alternativeExplanations,
+                    assumptions: s.assumptions?.length ? s.assumptions : base.assumptions,
+                    monitoringActions: s.monitoringActions?.length ? s.monitoringActions : base.monitoringActions,
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, s.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, s.supportingSourceIds)
+                  };
+              return { createData, updateData };
+            }
+          );
+
+          buildModelSteps(
+            dedupedRecs,
+            existingRecMap,
+            'strategicRecommendationRecord',
+            fetchExistingRecs,
+            (normTitle, r, existing, isConcurrentReconcile) => {
+              const createData = {
+                competitorId,
+                analysisRunId,
+                title: r.title,
+                normalizedTitle: normTitle,
+                category: r.category || 'Competitive differentiation',
+                businessObjective: r.businessObjective || r.relevance || r.rationale || r.title,
+                description: r.action || r.description || r.rationale,
+                expectedBenefit: r.expectedBenefit || null,
+                potentialRisks: Array.isArray(r.potentialRisks) ? r.potentialRisks : [],
+                complexity: r.complexity || 'Medium',
+                priority: r.priority || 'MEDIUM',
+                nextSteps: Array.isArray(r.nextSteps) ? r.nextSteps : [],
+                assumptions: Array.isArray(r.assumptions) ? r.assumptions : [],
+                limitations: Array.isArray(r.limitations) ? r.limitations : [],
+                successIndicators: Array.isArray(r.successIndicators) ? r.successIndicators : [],
+                relatedThreatTitles: Array.isArray(r.relatedThreatTitles) ? r.relatedThreatTitles : [],
+                relatedOpportunityTitles: Array.isArray(r.relatedOpportunityTitles) ? r.relatedOpportunityTitles : [],
+                supportingEventIds: mergeIdUnion([], r.supportingEventIds),
+                supportingSourceIds: mergeIdUnion([], r.supportingSourceIds),
+                priorityScore: typeof r.priorityScore === 'number' ? r.priorityScore : null,
+                ...(r.priorityBreakdown != null ? { priorityBreakdown: r.priorityBreakdown } : {})
+              };
+              const base = existing || createData;
+              const updateData = isConcurrentReconcile
+                ? {
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, r.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, r.supportingSourceIds)
+                  }
+                : {
+                    analysisRunId,
+                    category: r.category || base.category,
+                    businessObjective: r.businessObjective || base.businessObjective,
+                    description: r.action || r.description || base.description,
+                    expectedBenefit: r.expectedBenefit || base.expectedBenefit,
+                    potentialRisks: r.potentialRisks?.length ? r.potentialRisks : base.potentialRisks,
+                    complexity: r.complexity || base.complexity,
+                    priority: r.priority || base.priority,
+                    nextSteps: r.nextSteps?.length ? r.nextSteps : base.nextSteps,
+                    assumptions: r.assumptions?.length ? r.assumptions : base.assumptions,
+                    limitations: r.limitations?.length ? r.limitations : base.limitations,
+                    successIndicators: r.successIndicators?.length ? r.successIndicators : base.successIndicators,
+                    relatedThreatTitles: r.relatedThreatTitles?.length ? r.relatedThreatTitles : base.relatedThreatTitles,
+                    relatedOpportunityTitles: r.relatedOpportunityTitles?.length ? r.relatedOpportunityTitles : base.relatedOpportunityTitles,
+                    supportingEventIds: mergeIdUnion(base.supportingEventIds, r.supportingEventIds),
+                    supportingSourceIds: mergeIdUnion(base.supportingSourceIds, r.supportingSourceIds),
+                    priorityScore: r.priorityScore ?? base.priorityScore,
+                    ...(r.priorityBreakdown !== undefined ? { priorityBreakdown: r.priorityBreakdown ?? base.priorityBreakdown } : {})
+                  };
+              return { createData, updateData };
+            }
+          );
+
+          try {
+            const batchResults = await runBatchTransaction(stepFactories, { db: target });
+
+            // Extract the trailing findMany result for each non-empty model group
+            let cursor = 0;
+            const takeModelRows = (dedupedEntries, existingMap) => {
+              if (dedupedEntries.length === 0) return [];
+              let hasCreate = false;
+              let updateCount = 0;
+              for (const [k] of dedupedEntries) {
+                if (existingMap.has(k)) updateCount += 1;
+                else hasCreate = true;
+              }
+              cursor += (hasCreate ? 1 : 0) + updateCount;
+              const rows = batchResults[cursor];
+              cursor += 1;
+              return Array.isArray(rows) ? rows : [];
+            };
+
+            const savedMovements = takeModelRows(dedupedMovements, existingMovementMap);
+            const savedThreats = takeModelRows(dedupedThreats, existingThreatMap);
+            const savedOpportunities = takeModelRows(dedupedOpportunities, existingOppMap);
+            const savedSignals = takeModelRows(dedupedSignals, existingSignalMap);
+            const savedRecs = takeModelRows(dedupedRecs, existingRecMap);
+
+            // Detect concurrent skipDuplicates collision where a concurrent writer created the key
+            // before our createMany ran, leaving our incoming supportingEventIds/SourceIds unmerged.
+            const checkNeedsMerge = (dedupedEntries, savedRows, keyFn) => {
+              const byKey = new Map(savedRows.map((r) => [keyFn(r), r]));
+              return dedupedEntries.some(([k, item]) => {
+                const row = byKey.get(k);
+                return !row || !hasAllIds(row.supportingEventIds, item.supportingEventIds) || !hasAllIds(row.supportingSourceIds, item.supportingSourceIds);
+              });
+            };
+
+            const needsConcurrentMerge =
+              attempt < maxAttempts &&
+              (
+                checkNeedsMerge(dedupedMovements, savedMovements, (r) => `${r.category}::${r.normalizedKey}`) ||
+                checkNeedsMerge(dedupedThreats, savedThreats, (r) => r.normalizedTitle) ||
+                checkNeedsMerge(dedupedOpportunities, savedOpportunities, (r) => r.normalizedTitle) ||
+                checkNeedsMerge(dedupedSignals, savedSignals, (r) => r.normalizedTitle) ||
+                checkNeedsMerge(dedupedRecs, savedRecs, (r) => r.normalizedTitle)
+              );
+
+            if (needsConcurrentMerge) {
+              continue;
+            }
+
+            return {
+              movements: savedMovements,
+              threats: savedThreats,
+              opportunities: savedOpportunities,
+              predictiveSignals: savedSignals,
+              recommendations: savedRecs
+            };
+          } catch (batchErr) {
+            if (batchErr?.code === 'P2025' && attempt < maxAttempts) {
+              // Optimistic concurrency conflict (updatedAt changed concurrently); retry once with merged state
+              continue;
+            }
+            throw batchErr;
+          }
+        }
+      };
+
+      if (isTransactionClient(target)) {
+        return await executeStrategicPass();
+      }
+      return await withCompetitorStrategicWriteLock(competitorId, executeStrategicPass);
     } catch (err) {
       throw wrapDatabaseError(err, 'Failed to persist strategic intelligence artifacts.');
     }

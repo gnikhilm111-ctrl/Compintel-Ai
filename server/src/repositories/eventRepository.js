@@ -2,7 +2,11 @@
  * CompIntel AI - Competitive Event Repository (PostgreSQL via Prisma)
  */
 
-import { getPrismaClient, wrapDatabaseError } from '../db/prismaClient.js';
+import {
+  getPrismaClient,
+  runInTransaction,
+  wrapDatabaseError
+} from '../db/prismaClient.js';
 import { normalizeUrlForDedupe } from '../utils/contentExtractor.js';
 import { isValidHttpUrl, isValidIsoDate } from '../utils/validation.js';
 
@@ -169,14 +173,13 @@ export const eventRepository = {
   },
 
   /**
-   * Atomically creates or upgrades a ResearchSource + CompetitiveEvent inside a Prisma transaction.
-   * Preserves provenance and never overwrites stronger evidence with weaker evidence.
+   * Atomically creates or upgrades a ResearchSource + CompetitiveEvent inside a short-lived
+   * Prisma transaction (never spanning external API requests). Correctly reuses an active `tx`
+   * client if passed via `db`, or opens a lifecycle-guarded transaction on the root PrismaClient.
    */
-  async createOrUpgradeEventWithSourceTx({ eventData, sourceData = null }) {
+  async createOrUpgradeEventWithSourceTx({ eventData, sourceData = null, db = null }) {
     try {
-      const prisma = getPrismaClient();
-
-      const saved = await prisma.$transaction(async (tx) => {
+      const saved = await runInTransaction(async (tx) => {
         let sourceRecord = null;
         const candidateUrl = sourceData?.url || eventData.sourceUrl || null;
 
@@ -222,8 +225,14 @@ export const eventRepository = {
               sourceRecord = existingSource;
             }
           } else {
-            sourceRecord = await tx.researchSource.create({
-              data: {
+            sourceRecord = await tx.researchSource.upsert({
+              where: {
+                competitorId_normalizedUrl: {
+                  competitorId: eventData.competitorId,
+                  normalizedUrl: normUrl
+                }
+              },
+              create: {
                 competitorId: eventData.competitorId,
                 researchRunId: eventData.researchRunId || null,
                 url: candidateUrl,
@@ -235,7 +244,8 @@ export const eventRepository = {
                 evidenceQuality: incomingQuality,
                 robotsPolicyStatus: sourceData?.robotsPolicyStatus || null,
                 provenanceMetadata: sourceData?.provenanceMetadata ?? null
-              }
+              },
+              update: {}
             });
           }
         }
@@ -333,7 +343,7 @@ export const eventRepository = {
             source: true
           }
         });
-      });
+      }, { db, maxWait: 5_000, timeout: 10_000 });
 
       return mapEventRecord(saved);
     } catch (err) {

@@ -276,6 +276,7 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
   }
 
   const client = {
+    _isMockPrisma: true,
     _store: store,
     reset,
     seed,
@@ -283,7 +284,7 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
       return [{ '?column?': 1 }];
     },
     async $disconnect() {},
-    async $transaction(fn) {
+    async $transaction(fnOrOps, options = {}) {
       // Snapshot before running transaction so thrown errors roll back atomically
       const snapshot = {
         competitors: clone(Array.from(store.competitors.entries())),
@@ -300,9 +301,7 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
         gapAnalyses: clone(Array.from(store.gapAnalyses.entries())),
         alerts: clone(Array.from(store.alerts.entries()))
       };
-      try {
-        return await fn(client);
-      } catch (err) {
+      const restoreSnapshot = () => {
         store.competitors = new Map(snapshot.competitors);
         store.researchRuns = new Map(snapshot.researchRuns);
         store.researchSources = new Map(snapshot.researchSources);
@@ -316,7 +315,81 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
         store.recommendations = new Map(snapshot.recommendations);
         store.gapAnalyses = new Map(snapshot.gapAnalyses);
         store.alerts = new Map(snapshot.alerts);
+      };
+
+      if (Array.isArray(fnOrOps)) {
+        try {
+          return await Promise.all(fnOrOps);
+        } catch (err) {
+          restoreSnapshot();
+          throw err;
+        }
+      }
+
+      const timeoutMs = Number.isFinite(Number(options?.timeout)) && Number(options.timeout) > 0
+        ? Number(options.timeout)
+        : 5000;
+      const txState = { active: true, expired: false };
+      const timer = setTimeout(() => {
+        txState.active = false;
+        txState.expired = true;
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      const makeClosedTxErr = (modelName = 'researchSource', opName = 'findUnique') => {
+        const err = new Error(
+          `Invalid \`prisma.${modelName}.${opName}()\` invocation:\n\nTransaction API error: Transaction not found. Transaction ID is invalid, refers to an old closed transaction Prisma doesn't have information about anymore.`
+        );
+        err.code = 'P2028';
+        return err;
+      };
+
+      const txClient = new Proxy(client, {
+        get(target, prop) {
+          if (
+            prop === '$transaction' ||
+            prop === '$connect' ||
+            prop === '$disconnect' ||
+            prop === '$queryRaw' ||
+            prop === '_isMockPrisma' ||
+            prop === '_store' ||
+            prop === 'reset' ||
+            prop === 'seed'
+          ) {
+            return undefined;
+          }
+          const val = Reflect.get(target, prop);
+          if (val && typeof val === 'object') {
+            return new Proxy(val, {
+              get(dTarget, dProp) {
+                const fn = Reflect.get(dTarget, dProp);
+                if (typeof fn !== 'function') return fn;
+                return (...args) => {
+                  if (!txState.active) {
+                    return Promise.reject(makeClosedTxErr(String(prop), String(dProp)));
+                  }
+                  return fn.apply(dTarget, args);
+                };
+              }
+            });
+          }
+          return val;
+        }
+      });
+
+      try {
+        const res = await fnOrOps(txClient);
+        if (txState.expired) {
+          restoreSnapshot();
+          throw makeClosedTxErr('transaction', 'commit');
+        }
+        return res;
+      } catch (err) {
+        restoreSnapshot();
         throw err;
+      } finally {
+        clearTimeout(timer);
+        txState.active = false;
       }
     },
 
@@ -477,6 +550,9 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
         return null;
       },
       async create({ data }) {
+        if (!store.competitors.has(data.competitorId)) {
+          throw Object.assign(new Error('Foreign key failed'), { code: 'P2003' });
+        }
         for (const existing of store.researchSources.values()) {
           if (existing.competitorId === data.competitorId && existing.normalizedUrl === data.normalizedUrl) {
             throw makeP2002(['competitorId', 'normalizedUrl']);
@@ -500,6 +576,53 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
         store.researchSources.set(record.id, record);
         return clone(record);
       },
+      async createMany({ data = [], skipDuplicates = false }) {
+        let count = 0;
+        for (const item of data) {
+          if (!store.competitors.has(item.competitorId)) {
+            throw Object.assign(new Error('Foreign key failed'), { code: 'P2003' });
+          }
+          const dup = Array.from(store.researchSources.values()).find(
+            (existing) => existing.competitorId === item.competitorId && existing.normalizedUrl === item.normalizedUrl
+          );
+          if (dup) {
+            if (skipDuplicates) continue;
+            throw makeP2002(['competitorId', 'normalizedUrl']);
+          }
+          const record = {
+            id: item.id || randomUUID(),
+            competitorId: item.competitorId,
+            researchRunId: item.researchRunId ?? null,
+            url: item.url,
+            normalizedUrl: item.normalizedUrl,
+            title: item.title ?? null,
+            publisherDomain: item.publisherDomain ?? null,
+            publicationDate: item.publicationDate ?? null,
+            accessStatus: item.accessStatus,
+            evidenceQuality: item.evidenceQuality,
+            robotsPolicyStatus: item.robotsPolicyStatus ?? null,
+            retrievedAt: new Date(),
+            provenanceMetadata: item.provenanceMetadata ?? null
+          };
+          store.researchSources.set(record.id, record);
+          count += 1;
+        }
+        return { count };
+      },
+      async upsert({ where, create, update }) {
+        const pair = where?.competitorId_normalizedUrl;
+        const existing = pair
+          ? Array.from(store.researchSources.values()).find(
+              (s) => s.competitorId === pair.competitorId && s.normalizedUrl === pair.normalizedUrl
+            )
+          : (where?.id ? store.researchSources.get(where.id) : null);
+        if (existing) {
+          const updated = { ...existing, ...clone(update) };
+          store.researchSources.set(existing.id, updated);
+          return clone(updated);
+        }
+        return this.create({ data: create });
+      },
       async update({ where, data }) {
         const existing = store.researchSources.get(where.id);
         if (!existing) throw Object.assign(new Error('Not found'), { code: 'P2025' });
@@ -509,7 +632,8 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
       },
       async findMany(args = {}) {
         let rows = Array.from(store.researchSources.values()).filter((s) => {
-          if (args.where?.competitorId && s.competitorId !== args.where.competitorId) return false;
+          if (args.where?.competitorId && !matchStringFilter(s.competitorId, args.where.competitorId)) return false;
+          if (args.where?.normalizedUrl && !matchStringFilter(s.normalizedUrl, args.where.normalizedUrl)) return false;
           return true;
         });
         rows = applyOrder(rows, args.orderBy);
@@ -737,9 +861,11 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
         },
         async findMany(args = {}) {
           let rows = Array.from(mapRef.values()).filter((r) => {
-            if (args.where?.competitorId && r.competitorId !== args.where.competitorId) return false;
-            if (args.where?.subjectCompetitorId && r.subjectCompetitorId !== args.where.subjectCompetitorId) return false;
-            if (args.where?.status && r.status !== args.where.status) return false;
+            if (args.where?.competitorId && !matchStringFilter(r.competitorId, args.where.competitorId)) return false;
+            if (args.where?.subjectCompetitorId && !matchStringFilter(r.subjectCompetitorId, args.where.subjectCompetitorId)) return false;
+            if (args.where?.status && !matchStringFilter(r.status, args.where.status)) return false;
+            if (args.where?.normalizedKey && !matchStringFilter(r.normalizedKey, args.where.normalizedKey)) return false;
+            if (args.where?.normalizedTitle && !matchStringFilter(r.normalizedTitle, args.where.normalizedTitle)) return false;
             return true;
           });
           rows = applyOrder(rows, args.orderBy);
@@ -758,9 +884,31 @@ export function createMockPrismaClient({ seedDefaults = true } = {}) {
           mapRef.set(rec.id, rec);
           return clone(rec);
         },
+        async createMany({ data = [], skipDuplicates = false }) {
+          let count = 0;
+          const now = new Date();
+          for (const item of data) {
+            const dup = Array.from(mapRef.values()).find((r) => matchUnique(r, item));
+            if (dup) {
+              if (skipDuplicates) continue;
+              throw makeP2002(['unique']);
+            }
+            const rec = { id: item.id || randomUUID(), ...clone(item), firstDetectedAt: item.firstDetectedAt || now, createdAt: now, updatedAt: now };
+            mapRef.set(rec.id, rec);
+            count += 1;
+          }
+          return { count };
+        },
         async update({ where, data }) {
           const existing = mapRef.get(where.id);
           if (!existing) throw Object.assign(new Error('Not found'), { code: 'P2025' });
+          if (where.updatedAt !== undefined) {
+            const expectedTs = where.updatedAt instanceof Date ? where.updatedAt.getTime() : new Date(where.updatedAt).getTime();
+            const actualTs = existing.updatedAt instanceof Date ? existing.updatedAt.getTime() : new Date(existing.updatedAt).getTime();
+            if (expectedTs !== actualTs) {
+              throw Object.assign(new Error('Record modified concurrently'), { code: 'P2025' });
+            }
+          }
           const next = { ...existing, ...clone(data), updatedAt: new Date() };
           mapRef.set(existing.id, next);
           return clone(next);
