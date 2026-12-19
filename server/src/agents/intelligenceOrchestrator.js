@@ -78,6 +78,12 @@ function getBestRatingForEventIds(eventIds = [], assessmentById) {
 
 const activeAnalysisCompetitors = new Set();
 
+function parseBoundedBudgetMs(raw, fallback, min, max) {
+  const n = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
 export const intelligenceOrchestrator = {
   async analyze(rawRequest = {}, options = {}) {
     const validIds = await competitorService.getValidCompetitorIds();
@@ -168,6 +174,9 @@ export const intelligenceOrchestrator = {
         researchRepository.listRunsByCompetitor(competitor.id, 5)
       ]);
 
+      const researchTimeoutMs = options.researchTimeoutMs ?? parseBoundedBudgetMs(process.env.RESEARCH_AGENT_TIMEOUT_MS, 60_000, 5_000, 120_000);
+      const agentTimeoutMs = options.agentTimeoutMs ?? parseBoundedBudgetMs(process.env.AGENT_TASK_TIMEOUT_MS, 25_000, 3_000, 60_000);
+
       const [researchResult, hindsightRes] = await Promise.all([
         agents.research.execute({
           competitor,
@@ -181,7 +190,7 @@ export const intelligenceOrchestrator = {
           fetchFn: options.fetchFn,
           robotsPolicy: options.robotsPolicy || null,
           llmFn: options.researchLlmFn || options.llmFn || null,
-          timeoutMs: options.researchTimeoutMs ?? 20_000,
+          timeoutMs: researchTimeoutMs,
           maxRetries: options.researchMaxRetries ?? 0
         }),
         retrieveIsolatedHindsightContext(competitor, analysisObjective, options.hindsightService)
@@ -201,7 +210,7 @@ export const intelligenceOrchestrator = {
         analysisObjective,
         analysisRunId: runRecord.id,
         llmFn: options.evidenceLlmFn || options.llmFn || null,
-        timeoutMs: options.agentTimeoutMs ?? 15_000,
+        timeoutMs: agentTimeoutMs,
         maxRetries: options.agentMaxRetries ?? 1
       });
       await persistExec(2, evidenceResult);
@@ -239,7 +248,7 @@ export const intelligenceOrchestrator = {
           analysisObjective,
           analysisRunId: runRecord.id,
           llmFn: options.marketLlmFn || options.llmFn || null,
-          timeoutMs: options.agentTimeoutMs ?? 15_000,
+          timeoutMs: agentTimeoutMs,
           maxRetries: options.agentMaxRetries ?? 1
         });
         await persistExec(3, marketResult);
@@ -252,7 +261,7 @@ export const intelligenceOrchestrator = {
           analysisObjective,
           analysisRunId: runRecord.id,
           llmFn: options.strategyLlmFn || options.llmFn || null,
-          timeoutMs: options.agentTimeoutMs ?? 15_000,
+          timeoutMs: agentTimeoutMs,
           maxRetries: options.agentMaxRetries ?? 1
         });
         await persistExec(4, strategyResult);

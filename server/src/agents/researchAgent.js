@@ -7,6 +7,7 @@
 
 import { liveResearchService } from '../services/liveResearchService.js';
 import { eventRepository } from '../repositories/eventRepository.js';
+import { logger } from '../utils/logger.js';
 import { executeAgentTaskWithRetry } from './agentExecutionHelper.js';
 import { buildAgentExecutionResult, deepFreeze, validateResearchFinding } from './schemas.js';
 
@@ -51,6 +52,10 @@ export const researchAgent = {
     let attemptCount = 1;
 
     if (shouldRunLiveResearch) {
+      const innerResearchTimeoutMs = timeoutMs > 5_000
+        ? Math.max(3_000, timeoutMs - 3_000)
+        : timeoutMs;
+
       const exec = await executeAgentTaskWithRetry({
         agentName: 'ResearchAgent',
         timeoutMs,
@@ -59,6 +64,7 @@ export const researchAgent = {
           competitorId: competitor.id,
           topic: researchTopic,
           provider,
+          totalTimeoutMs: innerResearchTimeoutMs,
           ...(fetchFn ? { fetchFn } : {}),
           ...(robotsPolicy ? { robotsPolicy } : {}),
           ...(llmFn ? { llmFn } : {}),
@@ -73,6 +79,15 @@ export const researchAgent = {
         status = exec.timedOut ? 'timed_out' : 'failed';
         errorMsg = exec.error;
         warnings.push(`Live research failed (${exec.error}); proceeding with persisted competitor evidence if available.`);
+        logger.warn('[ResearchAgent] Live research did not complete within budget.', {
+          competitorId: competitor.id,
+          analysisRunId,
+          status,
+          durationMs,
+          attemptCount,
+          timeoutMs,
+          error: errorMsg
+        });
       } else {
         researchTelemetry = exec.value;
         researchRunId = researchTelemetry?.researchRunId || researchRunId;
@@ -134,6 +149,17 @@ export const researchAgent = {
       });
     }
 
+    logger.info('[ResearchAgent] Completed execution.', {
+      competitorId: competitor.id,
+      analysisRunId,
+      researchRunId,
+      status,
+      durationMs,
+      attemptCount,
+      findingsCount: findings.length,
+      stageTimingsMs: researchTelemetry?.stageTimingsMs || null
+    });
+
     return buildAgentExecutionResult({
       agentName: 'ResearchAgent',
       status,
@@ -162,7 +188,8 @@ export const researchAgent = {
               pagesFetched: researchTelemetry.pagesFetched ?? 0,
               pagesInaccessible: researchTelemetry.pagesInaccessible ?? 0,
               newEventsIndexed: researchTelemetry.newEventsIndexed ?? 0,
-              skippedDuplicatesCount: researchTelemetry.skippedDuplicatesCount ?? 0
+              skippedDuplicatesCount: researchTelemetry.skippedDuplicatesCount ?? 0,
+              stageTimingsMs: researchTelemetry.stageTimingsMs || null
             }
           : null
       })

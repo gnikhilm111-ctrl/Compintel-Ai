@@ -332,6 +332,10 @@ export function createRobotsPolicyService({
         expiresAt: nowFn() + Math.min(ttl, 5 * 60 * 1000)
       };
     } catch (err) {
+      // Never poison the origin cache with caller cancellation/timeout aborts
+      if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+        throw err;
+      }
       // Network failure, timeout, SSRF redirect block, unsupported content type -> fail closed
       logger.warn(`[RobotsPolicy] Failed to retrieve robots.txt for ${origin}:`, {
         code: err?.code,

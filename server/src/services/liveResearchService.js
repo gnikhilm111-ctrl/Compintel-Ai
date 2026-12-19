@@ -307,7 +307,8 @@ function buildResearchResult({
   partialErrors = [],
   warning = null,
   researchRunId = null,
-  alertsGeneratedCount = 0
+  alertsGeneratedCount = 0,
+  stageTimingsMs = null
 }) {
   return {
     ...(researchRunId ? { researchRunId } : {}),
@@ -338,8 +339,22 @@ function buildResearchResult({
     extractedEvents,
     skippedDuplicates,
     partialErrors,
+    ...(stageTimingsMs ? { stageTimingsMs } : {}),
     ...(warning ? { warning } : {})
   };
+}
+
+/**
+ * Executes async work over `items` in deterministic batches of `concurrency`,
+ * halting before starting a new batch when `shouldStop()` returns true.
+ */
+async function runInBoundedBatches(items, concurrency, worker, shouldStop = () => false) {
+  const limit = Math.max(1, Math.min(8, Number(concurrency) || 1));
+  for (let i = 0; i < items.length; i += limit) {
+    if (shouldStop()) break;
+    const slice = items.slice(i, i + limit);
+    await Promise.all(slice.map((item, offset) => worker(item, i + offset)));
+  }
 }
 
 const activeResearchCompetitors = new Set();
@@ -357,8 +372,10 @@ export const liveResearchService = {
     robotsPolicy = null,
     llmFn = null,
     signalFetcher = null,
-    signal = null
+    signal = null,
+    totalTimeoutMs = null
   }) => {
+    const runStartedAt = Date.now();
     const checkAborted = () => {
       if (signal?.aborted) {
         const abortErr = new Error('Live research aborted due to timeout or cancellation.');
@@ -391,10 +408,45 @@ export const liveResearchService = {
     let runRecord = null;
     let providerName = null;
     let queriesExecuted = buildCompetitorResearchQueries(competitor, cleanTopic);
+    const partialErrors = [];
+    const uniqueSources = [];
+    let sourcesRejectedUnsafe = 0;
+    let sourcesBlockedByRobots = 0;
+    let pagesAttempted = 0;
+    let sourcesFetched = 0;
+    let pagesInaccessible = 0;
+    let sourcesPersisted = false;
+    let currentStage = 'init';
+    const stageTimingsMs = {
+      tavilyDiscoveryMs: 0,
+      urlFilteringMs: 0,
+      robotsChecksMs: 0,
+      httpFetchingMs: 0,
+      contentExtractionMs: 0,
+      sourcePersistenceMs: 0,
+      groqExtractionMs: 0,
+      eventPersistenceMs: 0,
+      totalResearchMs: 0
+    };
+
     try {
     const maxResultsPerQuery = parseBoundedInt(process.env.RESEARCH_MAX_RESULTS_PER_QUERY, 5, 1, 10);
     const maxPagesFetch = parseBoundedInt(process.env.RESEARCH_MAX_PAGES_FETCH, 6, 1, 15);
     const timeoutMs = parseBoundedInt(process.env.RESEARCH_TIMEOUT_MS, 8000, 1000, 20000);
+    const pageTimeoutMs = parseBoundedInt(process.env.RESEARCH_PAGE_TIMEOUT_MS, timeoutMs, 1000, 15000);
+    const groqTimeoutMs = parseBoundedInt(process.env.GROQ_TIMEOUT_MS, 25000, 3000, 60000);
+    const searchConcurrency = parseBoundedInt(process.env.RESEARCH_SEARCH_CONCURRENCY, 2, 1, 4);
+    const robotsConcurrency = parseBoundedInt(process.env.RESEARCH_ROBOTS_CONCURRENCY, 3, 1, 5);
+    const fetchConcurrency = parseBoundedInt(process.env.RESEARCH_FETCH_CONCURRENCY, 2, 1, 4);
+    const researchTotalTimeoutMs = Number.isFinite(Number(totalTimeoutMs)) && Number(totalTimeoutMs) > 0
+      ? Math.min(Math.max(Number(totalTimeoutMs), 500), 120_000)
+      : parseBoundedInt(process.env.RESEARCH_TOTAL_TIMEOUT_MS, 55000, 5000, 120000);
+    const deadlineAt = runStartedAt + researchTotalTimeoutMs;
+    const getRemainingMs = () => deadlineAt - Date.now();
+    // Reserve budget for PostgreSQL + Groq extraction when total budget allows multi-stage execution
+    const extractionReserveMs = researchTotalTimeoutMs >= 15_000
+      ? Math.min(18_000, Math.floor(researchTotalTimeoutMs * 0.35))
+      : 0;
 
     runRecord = await researchRepository.createRun({
       competitorId: competitor.id,
@@ -405,6 +457,23 @@ export const liveResearchService = {
     });
 
     const finalizeAndBuild = async (resultArgs) => {
+      stageTimingsMs.totalResearchMs = Date.now() - runStartedAt;
+      logger.info('[LiveResearch] Stage timings recorded.', {
+        competitorId: competitor.id,
+        researchRunId: runRecord.id,
+        status: resultArgs.status,
+        counts: {
+          discovered: resultArgs.sourcesDiscovered || 0,
+          robotsBlocked: resultArgs.sourcesBlockedByRobots || 0,
+          attempted: resultArgs.pagesAttempted || 0,
+          fetched: resultArgs.sourcesFetched || 0,
+          inaccessible: resultArgs.pagesInaccessible || 0,
+          extracted: resultArgs.extractedCount || 0,
+          indexed: resultArgs.newEventsIndexed || 0
+        },
+        stageTimingsMs
+      });
+
       try {
         await researchRepository.completeRun(runRecord.id, {
           status: resultArgs.status,
@@ -423,6 +492,7 @@ export const liveResearchService = {
           diagnosticMetadata: {
             message: resultArgs.message,
             partialErrors: resultArgs.partialErrors || [],
+            stageTimingsMs: { ...stageTimingsMs },
             warning: resultArgs.warning || null
           }
         });
@@ -431,13 +501,15 @@ export const liveResearchService = {
       }
       return buildResearchResult({
         ...resultArgs,
+        stageTimingsMs: { ...stageTimingsMs },
         researchRunId: runRecord.id
       });
     };
 
     // 1. Source Discovery (either via injected signalFetcher or configured Search Provider)
+    currentStage = 'discovery';
+    const discoveryStartedAt = Date.now();
     let discoveredRaw = [];
-    const partialErrors = [];
     const providerStatuses = [];
 
     if (typeof signalFetcher === 'function') {
@@ -456,6 +528,7 @@ export const liveResearchService = {
             : [];
         } catch (err) {
           logger.error(`Signal fetcher failed for '${competitor.id}':`, err);
+          stageTimingsMs.tavilyDiscoveryMs = Date.now() - discoveryStartedAt;
           return await finalizeAndBuild({
             competitor,
             status: 'signal_fetch_failed',
@@ -469,6 +542,7 @@ export const liveResearchService = {
         const activeProvider = provider || resolveResearchProvider({ fetchFn });
         if (!activeProvider) {
           logger.info(`No research search provider configured for ${competitor.name}; returning honest unconfigured status.`);
+          stageTimingsMs.tavilyDiscoveryMs = Date.now() - discoveryStartedAt;
           return await finalizeAndBuild({
             competitor,
             status: 'unconfigured',
@@ -479,42 +553,57 @@ export const liveResearchService = {
 
         providerName = activeProvider.name;
 
-        for (const query of queriesExecuted) {
-          checkAborted();
-          try {
-            const searchRes = await activeProvider.search({
-              query,
-              maxResults: maxResultsPerQuery,
-              timeoutMs,
-              signal
-            });
-            providerStatuses.push(searchRes.status);
+        await runInBoundedBatches(
+          queriesExecuted,
+          searchConcurrency,
+          async (query) => {
+            checkAborted();
+            const remainingForSearch = getRemainingMs() - extractionReserveMs;
+            const queryTimeoutMs = remainingForSearch > 0
+              ? Math.min(timeoutMs, Math.max(1_500, remainingForSearch))
+              : Math.min(timeoutMs, Math.max(1_000, getRemainingMs()));
 
-            if (searchRes.status === 'ok' && Array.isArray(searchRes.results)) {
-              discoveredRaw.push(...searchRes.results);
-            } else if (searchRes.status !== 'empty' && searchRes.error) {
+            try {
+              const searchRes = await activeProvider.search({
+                query,
+                maxResults: maxResultsPerQuery,
+                timeoutMs: queryTimeoutMs,
+                signal
+              });
+              providerStatuses.push(searchRes.status);
+
+              if (searchRes.status === 'ok' && Array.isArray(searchRes.results)) {
+                discoveredRaw.push(...searchRes.results);
+              } else if (searchRes.status !== 'empty' && searchRes.error) {
+                partialErrors.push({
+                  stage: 'search',
+                  query,
+                  status: searchRes.status,
+                  error: searchRes.error
+                });
+              }
+            } catch (err) {
+              if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+                throw err;
+              }
+              providerStatuses.push('provider_error');
               partialErrors.push({
                 stage: 'search',
                 query,
-                status: searchRes.status,
-                error: searchRes.error
+                status: 'provider_error',
+                error: 'Search query failed.'
               });
             }
-          } catch {
-            providerStatuses.push('provider_error');
-            partialErrors.push({
-              stage: 'search',
-              query,
-              status: 'provider_error',
-              error: 'Search query failed.'
-            });
-          }
-        }
+          },
+          () => Boolean(signal?.aborted)
+        );
       }
+    stageTimingsMs.tavilyDiscoveryMs = Date.now() - discoveryStartedAt;
 
     // Validate URLs and deduplicate discovered sources before fetching pages
+    currentStage = 'url_filtering';
+    const urlFilterStartedAt = Date.now();
     const discoveredSourcesByUrl = new Map();
-    let sourcesRejectedUnsafe = 0;
 
     const rejectedUnsafeReasons = [];
     for (const item of discoveredRaw) {
@@ -545,7 +634,8 @@ export const liveResearchService = {
       });
     }
 
-    const uniqueSources = Array.from(discoveredSourcesByUrl.values());
+    uniqueSources.push(...discoveredSourcesByUrl.values());
+    stageTimingsMs.urlFilteringMs = Date.now() - urlFilterStartedAt;
     logger.info(`[LiveResearch] Discovery normalized for ${competitor.name}`, {
       competitorId: competitor.id,
       rawCount: discoveredRaw.length,
@@ -589,137 +679,194 @@ export const liveResearchService = {
       });
     }
 
-    // 2. Check robots.txt per origin & safely fetch accessible pages up to maxPagesFetch attempts
+    // 2. Check robots.txt per origin & safely fetch accessible pages within reserved stage budget
     // Scanning beyond the first N items when robots.txt blocks early URLs avoids wasting accessible public sources.
     const activeRobotsPolicy = robotsPolicy
       || (fetchFn === safeFetchExternalUrl ? robotsPolicyService : createRobotsPolicyService({ fetchFn }));
 
-    let sourcesBlockedByRobots = 0;
-    let pagesAttempted = 0;
-    let sourcesFetched = 0;
-    let pagesInaccessible = 0;
     const maxRobotScans = Math.min(uniqueSources.length, maxPagesFetch * 3);
+    let fetchBudgetExhausted = false;
 
     if (typeof signalFetcher !== 'function') {
-      for (let idx = 0; idx < maxRobotScans && pagesAttempted < maxPagesFetch; idx += 1) {
-        const src = uniqueSources[idx];
-        checkAborted();
-        // Apply robots.txt policy BEFORE every discovered page fetch
-        const robotsCheck = await activeRobotsPolicy.canFetch(src.url, { signal });
-        if (!robotsCheck.allowed) {
-          sourcesBlockedByRobots += 1;
-          src.robotsStatus = 'robots_disallowed';
-          // Retain search snippet only if available; otherwise keep explicit robots_disallowed status
-          src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'robots_disallowed';
-          partialErrors.push({
-            stage: 'robots',
-            url: src.url,
-            status: 'robots_disallowed',
-            policyStatus: robotsCheck.policyStatus,
-            ...(robotsCheck.matchedRule ? { matchedRule: robotsCheck.matchedRule } : {}),
-            error: robotsCheck.reason || 'Disallowed by robots.txt policy.'
-          });
-          logger.info(`[LiveResearch] Skipped robots-disallowed URL; continuing to next public source.`, {
-            url: src.url,
-            policyStatus: robotsCheck.policyStatus
-          });
-          continue;
-        }
+      currentStage = 'robots_checks';
+      const robotsStartedAt = Date.now();
+      const candidateSlice = uniqueSources.slice(0, maxRobotScans);
+      const allowedCandidates = [];
 
-        checkAborted();
-        pagesAttempted += 1;
+      await runInBoundedBatches(
+        candidateSlice,
+        robotsConcurrency,
+        async (src) => {
+          checkAborted();
+          if (extractionReserveMs > 0 && getRemainingMs() <= extractionReserveMs) {
+            fetchBudgetExhausted = true;
+            return;
+          }
+          const robotsCheck = await activeRobotsPolicy.canFetch(src.url, { signal });
+          if (!robotsCheck.allowed) {
+            sourcesBlockedByRobots += 1;
+            src.robotsStatus = 'robots_disallowed';
+            // Retain search snippet only if available; otherwise keep explicit robots_disallowed status
+            src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'robots_disallowed';
+            partialErrors.push({
+              stage: 'robots',
+              url: src.url,
+              status: 'robots_disallowed',
+              policyStatus: robotsCheck.policyStatus,
+              ...(robotsCheck.matchedRule ? { matchedRule: robotsCheck.matchedRule } : {}),
+              error: robotsCheck.reason || 'Disallowed by robots.txt policy.'
+            });
+            logger.info(`[LiveResearch] Skipped robots-disallowed URL; continuing to next public source.`, {
+              url: src.url,
+              policyStatus: robotsCheck.policyStatus
+            });
+            return;
+          }
+          allowedCandidates.push(src);
+        },
+        () => Boolean(signal?.aborted) || allowedCandidates.length >= maxPagesFetch || fetchBudgetExhausted
+      );
+      stageTimingsMs.robotsChecksMs = Date.now() - robotsStartedAt;
 
-        try {
-          const pageRes = await fetchFn(src.url, {
-            method: 'GET',
-            totalTimeoutMs: timeoutMs,
-            signal
-          });
+      // Preserve original discovery ordering among allowed candidates and enforce maxPagesFetch limit
+      const allowedSet = new Set(allowedCandidates);
+      const pagesToFetch = candidateSlice.filter((s) => allowedSet.has(s)).slice(0, maxPagesFetch);
 
-          if (pageRes.statusCode >= 200 && pageRes.statusCode < 300 && pageRes.body) {
-            const parsed = extractTextFromResponse({
-              body: pageRes.body,
-              contentType: pageRes.contentType
+      currentStage = 'http_fetching';
+      const fetchStageStartedAt = Date.now();
+
+      await runInBoundedBatches(
+        pagesToFetch,
+        fetchConcurrency,
+        async (src) => {
+          checkAborted();
+          const remainingBeforeReserve = getRemainingMs() - extractionReserveMs;
+          if (extractionReserveMs > 0 && remainingBeforeReserve < 1_000) {
+            fetchBudgetExhausted = true;
+            return;
+          }
+
+          const effectivePageTimeoutMs = extractionReserveMs > 0
+            ? Math.min(pageTimeoutMs, Math.max(1_000, remainingBeforeReserve))
+            : Math.min(pageTimeoutMs, Math.max(1_000, getRemainingMs()));
+
+          pagesAttempted += 1;
+
+          try {
+            const pageRes = await fetchFn(src.url, {
+              method: 'GET',
+              totalTimeoutMs: effectivePageTimeoutMs,
+              signal
             });
 
-            if (parsed.noindex) {
-              pagesInaccessible += 1;
-              src.robotsStatus = 'robots_noindex';
-              src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'robots_disallowed';
-              partialErrors.push({
-                stage: 'fetch',
-                url: src.url,
-                status: 'robots_noindex',
-                error: 'Page meta robots directive disallows indexing; kept search snippet only.'
+            if (pageRes.statusCode >= 200 && pageRes.statusCode < 300 && pageRes.body) {
+              const extractStartedAt = Date.now();
+              const parsed = extractTextFromResponse({
+                body: pageRes.body,
+                contentType: pageRes.contentType
               });
-              logger.info(`[LiveResearch] Page marked noindex; skipped full-page body.`, { url: src.url });
-            } else if (parsed.text && parsed.text.length > 0) {
-              src.accessStatus = 'fetched';
-              src.url = pageRes.finalUrl || src.url;
-              src.title = parsed.title ? sanitizeUntrustedText(parsed.title, 300) : src.title;
-              src.publishedDate = parsed.publishedDate || src.publishedDate;
-              src.extractedText = sanitizeUntrustedText(parsed.text, 4500);
-              sourcesFetched += 1;
 
-              const finalNorm = normalizeUrlForDedupe(src.url);
-              if (finalNorm && !discoveredSourcesByUrl.has(finalNorm)) {
-                discoveredSourcesByUrl.set(finalNorm, src);
+              if (parsed.noindex) {
+                pagesInaccessible += 1;
+                src.robotsStatus = 'robots_noindex';
+                src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'robots_disallowed';
+                partialErrors.push({
+                  stage: 'fetch',
+                  url: src.url,
+                  status: 'robots_noindex',
+                  error: 'Page meta robots directive disallows indexing; kept search snippet only.'
+                });
+                logger.info(`[LiveResearch] Page marked noindex; skipped full-page body.`, { url: src.url });
+              } else if (parsed.text && parsed.text.length > 0) {
+                src.accessStatus = 'fetched';
+                src.url = pageRes.finalUrl || src.url;
+                src.title = parsed.title ? sanitizeUntrustedText(parsed.title, 300) : src.title;
+                src.publishedDate = parsed.publishedDate || src.publishedDate;
+                src.extractedText = sanitizeUntrustedText(parsed.text, 4500);
+                sourcesFetched += 1;
+
+                const finalNorm = normalizeUrlForDedupe(src.url);
+                if (finalNorm && !discoveredSourcesByUrl.has(finalNorm)) {
+                  discoveredSourcesByUrl.set(finalNorm, src);
+                }
+                logger.info(`[LiveResearch] Fetched and extracted page content.`, {
+                  url: src.url,
+                  statusCode: pageRes.statusCode,
+                  extractedChars: src.extractedText.length
+                });
+              } else {
+                pagesInaccessible += 1;
+                src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'inaccessible';
+                partialErrors.push({
+                  stage: 'fetch',
+                  url: src.url,
+                  status: 'empty_body',
+                  error: 'Page returned empty readable text.'
+                });
+                logger.warn(`[LiveResearch] Fetched page produced empty readable text.`, {
+                  url: src.url,
+                  statusCode: pageRes.statusCode,
+                  contentType: pageRes.contentType || null
+                });
               }
-              logger.info(`[LiveResearch] Fetched and extracted page content.`, {
-                url: src.url,
-                statusCode: pageRes.statusCode,
-                extractedChars: src.extractedText.length
-              });
+              stageTimingsMs.contentExtractionMs += Date.now() - extractStartedAt;
             } else {
               pagesInaccessible += 1;
               src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'inaccessible';
               partialErrors.push({
                 stage: 'fetch',
                 url: src.url,
-                status: 'empty_body',
-                error: 'Page returned empty readable text.'
+                status: `http_${pageRes.statusCode}`,
+                error: `Source returned HTTP ${pageRes.statusCode}.`
               });
-              logger.warn(`[LiveResearch] Fetched page produced empty readable text.`, {
+              logger.warn(`[LiveResearch] Page fetch returned non-2xx or empty body.`, {
                 url: src.url,
-                statusCode: pageRes.statusCode,
-                contentType: pageRes.contentType || null
+                statusCode: pageRes.statusCode
               });
             }
-          } else {
+          } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+              throw err;
+            }
             pagesInaccessible += 1;
             src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'inaccessible';
             partialErrors.push({
               stage: 'fetch',
               url: src.url,
-              status: `http_${pageRes.statusCode}`,
-              error: `Source returned HTTP ${pageRes.statusCode}.`
+              status: err?.code || 'fetch_failed',
+              error: err?.message || 'Unable to safely fetch source page.'
             });
-            logger.warn(`[LiveResearch] Page fetch returned non-2xx or empty body.`, {
+            logger.warn(`[LiveResearch] Page fetch failed.`, {
               url: src.url,
-              statusCode: pageRes.statusCode
+              code: err?.code || 'fetch_failed',
+              error: err?.message
             });
           }
-        } catch (err) {
-          pagesInaccessible += 1;
-          src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'inaccessible';
-          partialErrors.push({
-            stage: 'fetch',
-            url: src.url,
-            status: err?.code || 'fetch_failed',
-            error: err?.message || 'Unable to safely fetch source page.'
-          });
-          logger.warn(`[LiveResearch] Page fetch failed.`, {
-            url: src.url,
-            code: err?.code || 'fetch_failed',
-            error: err?.message
-          });
-        }
+        },
+        () => Boolean(signal?.aborted) || fetchBudgetExhausted
+      );
+
+      if (fetchBudgetExhausted) {
+        partialErrors.push({
+          stage: 'fetch',
+          status: 'fetch_budget_exhausted',
+          error: 'Stopped fetching additional pages early to preserve budget for evidence persistence and AI extraction.'
+        });
+        logger.warn('[LiveResearch] Stopped page fetch loop early to reserve Groq extraction & persistence budget.', {
+          competitorId: competitor.id,
+          pagesAttempted,
+          sourcesFetched,
+          remainingMs: getRemainingMs()
+        });
       }
+      stageTimingsMs.httpFetchingMs = Date.now() - fetchStageStartedAt;
     }
 
     // Persist discovered source provenance cleanly in PostgreSQL before filtering/extraction
     // (All external search/robots/page HTTP requests have already completed at this point)
+    currentStage = 'source_persistence';
     checkAborted();
+    const sourcePersistStartedAt = Date.now();
     const persistedSources = await researchRepository.persistDiscoveredSources({
       competitorId: competitor.id,
       researchRunId: runRecord.id,
@@ -732,10 +879,13 @@ export const liveResearchService = {
         }
       }))
     });
+    sourcesPersisted = true;
+    stageTimingsMs.sourcePersistenceMs = Date.now() - sourcePersistStartedAt;
     logger.info(`[LiveResearch] Persisted discovered research sources.`, {
       competitorId: competitor.id,
       normalizedSourcesCount: uniqueSources.length,
-      persistedSourcesCount: Array.isArray(persistedSources) ? persistedSources.length : 0
+      persistedSourcesCount: Array.isArray(persistedSources) ? persistedSources.length : 0,
+      sourcePersistenceMs: stageTimingsMs.sourcePersistenceMs
     });
 
     // Prioritize fetched full_page sources first, then strongest snippet_only sources
@@ -839,7 +989,34 @@ STRICT RULES:
       promptChars: userMessage.length
     });
 
+    currentStage = 'groq_extraction';
+    const groqStageStartedAt = Date.now();
     checkAborted();
+    const remainingForGroq = getRemainingMs();
+    if (remainingForGroq < 1_000 && extractionReserveMs > 0) {
+      stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
+      partialErrors.push({
+        stage: 'extraction',
+        status: 'extraction_budget_exhausted',
+        error: 'Insufficient remaining time budget for Groq extraction after discovery and page fetching.'
+      });
+      return await finalizeAndBuild({
+        competitor,
+        status: 'extraction_failed',
+        provider: providerName,
+        message: 'Discovered sources were persisted, but insufficient time remained for AI event extraction.',
+        queriesExecuted,
+        sourcesDiscovered: uniqueSources.length,
+        sourcesRejectedUnsafe,
+        sourcesBlockedByRobots,
+        pagesAttempted,
+        sourcesFetched,
+        pagesInaccessible,
+        rawSignalsCount: usableSources.length,
+        partialErrors
+      });
+    }
+
     let llmResult;
     try {
       llmResult = await activeLlmFn({
@@ -847,11 +1024,13 @@ STRICT RULES:
         userMessage,
         enableTools: false,
         signal,
+        timeoutMs: Math.min(groqTimeoutMs, Math.max(2_000, remainingForGroq)),
         maxUserMessageLength: 28_000,
         maxTokens: 4000,
         preserveStructuredTags: true
       });
     } catch (err) {
+      stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
       if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
         throw err;
       }
@@ -879,6 +1058,7 @@ STRICT RULES:
       (typeof llmResult?.provider === 'string' && llmResult.provider.startsWith('CompIntel Local Fallback'));
 
     if (llmFellBackLocally) {
+      stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
       logger.warn(`[LiveResearch] Groq extraction returned local fallback instead of LLM output; aborting extraction cleanly.`, {
         competitorId: competitor.id,
         provider: llmResult?.provider || null
@@ -956,8 +1136,11 @@ STRICT RULES:
         rejections: rejectedInvalid.slice(0, 10)
       });
     }
+    stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
 
     // 5. Retrieve existing events from PostgreSQL for URL + semantic deduplication
+    currentStage = 'event_persistence';
+    const eventPersistStartedAt = Date.now();
     let existingEvents = [];
     let memoryRetrievalWarning = null;
     try {
@@ -1130,6 +1313,7 @@ STRICT RULES:
     logger.info(
       `Live research (${status}) for ${competitor.name}: ${uniqueSources.length} discovered, ${sourcesBlockedByRobots} robots-blocked, ${pagesAttempted} attempted, ${sourcesFetched} fetched, ${pagesInaccessible} inaccessible, ${validatedEvents.length} extracted, ${newIndexedEvents.length} indexed, ${createdAlerts.length} alert(s).`
     );
+    stageTimingsMs.eventPersistenceMs = Date.now() - eventPersistStartedAt;
 
     return await finalizeAndBuild({
       competitor,
@@ -1157,12 +1341,58 @@ STRICT RULES:
     });
     } catch (unexpectedErr) {
       const wasAborted = Boolean(signal?.aborted) || unexpectedErr?.name === 'AbortError' || unexpectedErr?.code === 'ABORT_ERR';
+      stageTimingsMs.totalResearchMs = Date.now() - runStartedAt;
+
+      // Best-effort preservation of discovered sources if abort occurred before sourcePersistenceMs ran
+      if (uniqueSources.length > 0 && !sourcesPersisted && runRecord?.id) {
+        const persistCatchStart = Date.now();
+        await researchRepository.persistDiscoveredSources({
+          competitorId: competitor.id,
+          researchRunId: runRecord.id,
+          sources: uniqueSources.map((s) => ({
+            ...s,
+            robotsPolicyStatus: s.robotsStatus || (s.accessStatus === 'robots_disallowed' ? 'robots_disallowed' : null),
+            provenanceMetadata: {
+              snippetAvailable: Boolean(s.snippet && s.snippet.length >= 15),
+              snippet: s.snippet ? s.snippet.slice(0, 600) : null,
+              abortedAtStage: currentStage
+            }
+          }))
+        }).catch(() => {});
+        stageTimingsMs.sourcePersistenceMs = Date.now() - persistCatchStart;
+      }
+
+      logger.warn('[LiveResearch] Research exited prematurely.', {
+        competitorId: competitor.id,
+        researchRunId: runRecord?.id || null,
+        status: wasAborted ? 'cancelled' : 'failed',
+        abortedAtStage: currentStage,
+        stageTimingsMs,
+        counts: {
+          discovered: uniqueSources.length,
+          robotsBlocked: sourcesBlockedByRobots,
+          attempted: pagesAttempted,
+          fetched: sourcesFetched,
+          inaccessible: pagesInaccessible
+        },
+        error: unexpectedErr?.message
+      });
+
       if (runRecord?.id) {
         await researchRepository.completeRun(runRecord.id, {
           status: wasAborted ? 'cancelled' : 'failed',
           provider: providerName,
           queriesExecuted,
+          sourcesDiscovered: uniqueSources.length,
+          sourcesRejectedUnsafe,
+          sourcesBlockedByRobots,
+          pagesAttempted,
+          sourcesFetched,
+          pagesInaccessible,
           diagnosticMetadata: {
+            abortedAtStage: currentStage,
+            stageTimingsMs: { ...stageTimingsMs },
+            partialErrors,
             error: unexpectedErr?.message || (wasAborted ? 'Research cancelled due to timeout.' : 'Unexpected error during live research.')
           }
         }).catch(() => {});

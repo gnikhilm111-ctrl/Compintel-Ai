@@ -29,30 +29,61 @@ function parseBoundedInt(raw, fallback, min, max) {
   return Math.min(Math.max(n, min), max);
 }
 
+function waitAbortable(ms, signal = null) {
+  if (!signal) {
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      if (typeof t.unref === 'function') t.unref();
+    });
+  }
+  if (signal.aborted) {
+    const abortErr = new Error('Search request aborted.');
+    abortErr.code = 'ABORT_ERR';
+    abortErr.name = 'AbortError';
+    return Promise.reject(abortErr);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      const abortErr = new Error('Search request aborted.');
+      abortErr.code = 'ABORT_ERR';
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (typeof t.unref === 'function') t.unref();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Executes a search provider request with a single bounded transient retry on
- * 5xx/network/timeout failures (never retries 400/401/403/429).
+ * 5xx/network/timeout failures (never retries 400/401/403/429 or aborts).
  */
 async function executeWithSingleTransientRetry(fn, signal = null) {
   if (signal?.aborted) {
     const abortErr = new Error('Search request aborted.');
     abortErr.code = 'ABORT_ERR';
+    abortErr.name = 'AbortError';
     throw abortErr;
   }
   try {
     const first = await fn();
     if (signal?.aborted) return first;
     if (first && typeof first.statusCode === 'number' && first.statusCode >= 500 && first.statusCode < 600) {
-      await new Promise((r) => setTimeout(r, 200));
+      await waitAbortable(200, signal);
       if (signal?.aborted) return first;
       return await fn();
     }
     return first;
   } catch (err) {
-    if (signal?.aborted || err?.code === 'ABORT_ERR') throw err;
+    if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') throw err;
     const retryable = err?.code === 'NETWORK_ERROR' || err?.code === 'RESPONSE_READ_ERROR';
     if (!retryable) throw err;
-    await new Promise((r) => setTimeout(r, 200));
+    await waitAbortable(200, signal);
     if (signal?.aborted) throw err;
     return await fn();
   }

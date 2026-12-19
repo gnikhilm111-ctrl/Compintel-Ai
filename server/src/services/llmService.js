@@ -265,7 +265,7 @@ ${sanitizedMemories.length > 0
         for (let idx = 0; idx < candidateModels.length; idx += 1) {
           const targetModel = candidateModels[idx];
           const remainingMs = deadlineAt - Date.now();
-          if (callAbortController.signal.aborted || remainingMs < 250) {
+          if (callAbortController.signal.aborted || remainingMs < (idx > 0 ? 1500 : 250)) {
             break;
           }
 
