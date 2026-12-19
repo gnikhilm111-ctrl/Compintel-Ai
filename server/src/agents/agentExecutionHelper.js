@@ -195,6 +195,7 @@ export async function invokeStructuredAgentLlm({
     memoryContext,
     competitorData,
     enableTools: false,
+    maxTokens: 3000,
     ...(signal ? { signal } : {})
   });
 
@@ -206,7 +207,7 @@ export async function invokeStructuredAgentLlm({
   }
 
   // Guard against Groq falling back silently to Markdown local fallback on runtime API errors
-  if (typeof res?.provider === 'string' && res.provider.startsWith('CompIntel Local Fallback')) {
+  if (res?.ok === false || res?.isFallback === true || (typeof res?.provider === 'string' && res.provider.startsWith('CompIntel Local Fallback'))) {
     throw new Error('Upstream LLM provider unavailable; local fallback markdown returned instead of structured JSON.');
   }
 

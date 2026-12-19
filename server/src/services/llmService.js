@@ -174,7 +174,10 @@ export const llmService = {
     enableTools = false,
     allowedTools = null,
     signal = null,
-    timeoutMs = null
+    timeoutMs = null,
+    maxUserMessageLength = 2000,
+    maxTokens = 2500,
+    preserveStructuredTags = false
   }) => {
     if (signal?.aborted) {
       const abortErr = new Error('LLM completion aborted before execution.');
@@ -184,7 +187,16 @@ export const llmService = {
     }
 
     const groq = getGroqClient();
-    const safeQuestion = sanitizeUntrustedText(String(userMessage || ''), 2000);
+    const boundedUserMax = Number.isFinite(Number(maxUserMessageLength))
+      ? Math.min(Math.max(Number(maxUserMessageLength), 200), 32_000)
+      : 2000;
+    const rawUserMsg = String(userMessage || '');
+    const safeQuestion = preserveStructuredTags === true
+      ? rawUserMsg.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').slice(0, boundedUserMax).trim()
+      : sanitizeUntrustedText(rawUserMsg, boundedUserMax);
+    const effectiveMaxTokens = Number.isFinite(Number(maxTokens))
+      ? Math.min(Math.max(Number(maxTokens), 256), 8192)
+      : 2500;
     const sanitizedMemories = Array.isArray(memoryContext)
       ? memoryContext.map((m) => sanitizePromptMetadata(m))
       : [];
@@ -263,8 +275,8 @@ ${sanitizedMemories.length > 0
             const requestParams = {
               model: targetModel,
               messages,
-              temperature: 0.3,
-              max_tokens: 1500
+              temperature: 0.2,
+              max_tokens: effectiveMaxTokens
             };
 
             if (toolsOptedIn && activeSchemas.length > 0) {
@@ -279,7 +291,9 @@ ${sanitizedMemories.length > 0
             };
 
             const response = await groq.chat.completions.create(requestParams, sdkRequestOpts);
-            const responseMessage = response.choices[0]?.message;
+            const firstChoice = response.choices?.[0];
+            const finishReason = firstChoice?.finish_reason || null;
+            const responseMessage = firstChoice?.message;
 
             if (toolsOptedIn && responseMessage?.tool_calls && responseMessage.tool_calls.length > 0) {
               logger.info(`Groq SDK requested ${responseMessage.tool_calls.length} read-only tool execution(s).`);
@@ -344,15 +358,36 @@ ${sanitizedMemories.length > 0
               );
 
               return {
+                ok: true,
                 content: finalResponse.choices[0]?.message?.content || 'No final tool response generated.',
                 provider: `Groq SDK (${targetModel} with Read-Only Tools)`,
+                model: targetModel,
+                finishReason: finalResponse.choices[0]?.finish_reason || null,
                 usage: finalResponse.usage || null
               };
             }
 
+            const extractedContent = typeof responseMessage?.content === 'string' ? responseMessage.content.trim() : '';
+            if (!extractedContent) {
+              logger.warn(`Groq model "${targetModel}" returned empty message content.`, {
+                finishReason,
+                hasReasoning: Boolean(responseMessage?.reasoning),
+                completionTokens: response.usage?.completion_tokens ?? null
+              });
+              const emptyErr = new Error(
+                `Groq model "${targetModel}" returned empty content (finish_reason=${finishReason || 'unknown'}).`
+              );
+              emptyErr.status = 502;
+              throw emptyErr;
+            }
+
+            logger.info(`Groq API response received (model: "${targetModel}", finishReason: "${finishReason}", chars: ${extractedContent.length}).`);
             return {
-              content: responseMessage?.content || 'No response content generated.',
+              ok: true,
+              content: extractedContent,
               provider: `Groq SDK (${targetModel})`,
+              model: targetModel,
+              finishReason,
               usage: response.usage || null
             };
           } catch (modelErr) {
@@ -405,6 +440,8 @@ ${sanitizedMemories.length > 0
     const localSummary = await buildHonestLocalSummary(safeQuestion, sanitizedMemories, sanitizedCompetitorData);
 
     return {
+      ok: false,
+      isFallback: true,
       content: localSummary.analysis,
       provider: `CompIntel Local Fallback (${localSummary.toolName})`,
       toolResult: localSummary.toolResult,

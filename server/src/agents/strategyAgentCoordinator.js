@@ -7,6 +7,7 @@
  */
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
+import { logger } from '../utils/logger.js';
 import { buildAgentExecutionResult, validateStrategyOutput } from './schemas.js';
 
 export const multiAgentStrategyAgent = {
@@ -26,6 +27,13 @@ export const multiAgentStrategyAgent = {
     const validSourceIdSet = new Set(findings.map((f) => f.sourceId).filter(Boolean));
     const warnings = [];
     const limitations = [];
+
+    logger.info('[AgentInput] StrategyAgent invoked', {
+      competitorId: competitor.id,
+      analysisRunId,
+      findingsCount: findings.length,
+      sourceIdsCount: validSourceIdSet.size
+    });
 
     if (!evidenceAssessment) {
       warnings.push('Evidence assessments unavailable; StrategyAgent operating with reduced confidence.');
@@ -47,13 +55,13 @@ export const multiAgentStrategyAgent = {
       );
       return buildAgentExecutionResult({
         agentName: 'StrategyAgent',
-        status: 'completed',
+        status: 'skipped',
         competitorId: competitor.id,
         analysisRunId,
         durationMs: Date.now() - startMs,
         attemptCount: 1,
         warnings,
-        limitations: ['Insufficient persisted evidence to generate strategic recommendations.'],
+        limitations: ['Skipped: insufficient persisted evidence to generate strategic recommendations.'],
         output: emptyStrategy.data
       });
     }

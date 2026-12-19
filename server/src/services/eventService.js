@@ -39,6 +39,11 @@ export async function syncEventWithHindsightObservability(savedEvent) {
     const syncRes = await hindsightMemoryService.syncEventToHindsight(savedEvent);
     const memoryId = syncRes?.id ? String(syncRes.id) : savedEvent.id;
     await eventRepository.markHindsightSynced(savedEvent.id, memoryId);
+    logger.info('[Hindsight Sync] Event synchronized to Hindsight memory.', {
+      eventId: savedEvent.id,
+      competitorId: savedEvent.competitorId,
+      memoryId
+    });
     return {
       ...savedEvent,
       hindsightMemoryId: memoryId,

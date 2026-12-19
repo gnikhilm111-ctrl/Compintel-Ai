@@ -7,6 +7,7 @@
  */
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
+import { logger } from '../utils/logger.js';
 import {
   buildAgentExecutionResult,
   EVIDENCE_RUBRIC,
@@ -152,6 +153,13 @@ export const evidenceAnalystAgent = {
     const validSourceIdSet = new Set(findings.map((f) => f.sourceId).filter(Boolean));
     const findingsById = new Map(findings.map((f) => [f.eventId, f]));
 
+    logger.info('[AgentInput] EvidenceAnalystAgent invoked', {
+      competitorId: competitor.id,
+      analysisRunId,
+      findingsCount: findings.length,
+      sourceIdsCount: validSourceIdSet.size
+    });
+
     if (findings.length === 0) {
       const emptyValidated = validateEvidenceAssessmentOutput(
         { assessments: [], contradictions: [], duplicatesDetected: [], unverifiedFlags: ['No persisted findings available for analysis.'] },
@@ -159,12 +167,12 @@ export const evidenceAnalystAgent = {
       );
       return buildAgentExecutionResult({
         agentName: 'EvidenceAnalystAgent',
-        status: 'completed',
+        status: 'skipped',
         competitorId: competitor.id,
         analysisRunId,
         durationMs: Date.now() - startMs,
         attemptCount: 1,
-        limitations: ['Zero persisted competitor events were available for evidence validation.'],
+        limitations: ['Skipped: zero persisted competitor events were available for evidence validation.'],
         output: emptyValidated.data
       });
     }

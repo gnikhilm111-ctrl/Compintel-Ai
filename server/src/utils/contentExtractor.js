@@ -103,6 +103,12 @@ export function extractTextFromResponse({ body = '', contentType = 'text/html' }
     ? decodeHtmlEntities(titleMatch[1]).replace(/\s+/g, ' ').trim().slice(0, 300)
     : null;
 
+  const descMetaMatch = raw.match(/<meta[^>]+(?:name=["']description["']|property=["']og:description["'])[^>]+content=["']([^"']+)["']/i)
+    || raw.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:name=["']description["']|property=["']og:description["'])/i);
+  const metaDescription = descMetaMatch
+    ? decodeHtmlEntities(descMetaMatch[1]).replace(/\s+/g, ' ').trim().slice(0, 600)
+    : '';
+
   const dateMetaPatterns = [
     /<meta[^>]+property=["']article:published_time["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']article:published_time["']/i,
@@ -120,23 +126,37 @@ export function extractTextFromResponse({ body = '', contentType = 'text/html' }
     }
   }
 
-  const cleanedHtml = raw
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|svg|nav|footer|aside|iframe)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<\/(p|div|li|h[1-6]|tr|section|article|br)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ');
+  const stripHtmlFragment = (fragment) => {
+    const cleaned = String(fragment || '')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<(script|style|noscript|svg|nav|footer|aside|iframe|form|header)[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+      .replace(/<\/(p|div|li|h[1-6]|tr|section|article|br)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ');
+    return decodeHtmlEntities(cleaned)
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  };
 
-  const text = decodeHtmlEntities(cleanedHtml)
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-    .slice(0, 4000);
+  // Prefer primary <article> or <main> content so top-of-page navigation/menus do not
+  // exhaust the extraction character budget on large corporate/news HTML documents.
+  const mainMatch = raw.match(/<article[^>]*>([\s\S]*?)<\/article\s*>/i)
+    || raw.match(/<main[^>]*>([\s\S]*?)<\/main\s*>/i);
+  const primaryText = mainMatch ? stripHtmlFragment(mainMatch[1]) : '';
+  const fullText = stripHtmlFragment(raw);
+  let text = primaryText.length >= 120 ? primaryText : fullText;
+
+  if (!text && metaDescription) {
+    text = metaDescription;
+  } else if (text.length < 120 && metaDescription && !text.includes(metaDescription)) {
+    text = `${metaDescription}\n${text}`.trim();
+  }
 
   return {
     title,
     publishedDate,
     noindex,
-    text
+    text: text.slice(0, 6000)
   };
 }
 

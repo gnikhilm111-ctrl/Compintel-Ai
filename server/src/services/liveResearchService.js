@@ -39,6 +39,94 @@ function parseBoundedInt(raw, fallback, min, max) {
   return Math.min(Math.max(n, min), max);
 }
 
+/**
+ * Parses an LLM extraction completion cleanly without falling prey to greedy `[...]`
+ * regex spans across prose notes or `[redacted-tag]` markers. Supports raw JSON arrays,
+ * `{ events: [...] }` wrapper objects, markdown code fences, and reasoning `<think>` tags.
+ */
+export function parseExtractedEventsJson(rawContent) {
+  if (typeof rawContent !== 'string' || !rawContent.trim()) {
+    return { ok: false, events: [], parseError: 'LLM extraction returned empty content.' };
+  }
+
+  const stripped = rawContent
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```(?:json)?\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+
+  if (!stripped) {
+    return { ok: false, events: [], parseError: 'LLM extraction contained only reasoning tags or empty fences.' };
+  }
+
+  const extractArrayFromParsed = (val) => {
+    if (Array.isArray(val)) return val;
+    if (val && typeof val === 'object') {
+      if (Array.isArray(val.events)) return val.events;
+      if (Array.isArray(val.results)) return val.results;
+      if (Array.isArray(val.items)) return val.items;
+    }
+    return null;
+  };
+
+  try {
+    const direct = JSON.parse(stripped);
+    const directArr = extractArrayFromParsed(direct);
+    if (directArr) {
+      return { ok: true, events: directArr, parseError: null };
+    }
+  } catch {
+    // Fall through to balanced bracket scan
+  }
+
+  let lastJsonError = null;
+  for (let start = stripped.indexOf('['); start !== -1; start = stripped.indexOf('[', start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < stripped.length; i += 1) {
+      const ch = stripped[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '[') {
+        depth += 1;
+      } else if (ch === ']') {
+        depth -= 1;
+        if (depth === 0) {
+          const candidate = stripped.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(candidate);
+            if (Array.isArray(parsed)) {
+              return { ok: true, events: parsed, parseError: null };
+            }
+          } catch (err) {
+            lastJsonError = err.message;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    events: [],
+    parseError: lastJsonError || 'No valid JSON array found in LLM extraction response.'
+  };
+}
+
 function getEvidenceRank(quality) {
   if (quality === 'full_page') return 2;
   if (quality === 'snippet_only') return 1;
@@ -428,11 +516,16 @@ export const liveResearchService = {
     const discoveredSourcesByUrl = new Map();
     let sourcesRejectedUnsafe = 0;
 
+    const rejectedUnsafeReasons = [];
     for (const item of discoveredRaw) {
       if (!item || typeof item !== 'object') continue;
       const urlCheck = validateExternalUrlSyntax(item.url || '');
       if (!urlCheck.valid) {
         sourcesRejectedUnsafe += 1;
+        rejectedUnsafeReasons.push({
+          url: typeof item.url === 'string' ? item.url.slice(0, 120) : null,
+          reason: urlCheck.error
+        });
         continue;
       }
 
@@ -448,11 +541,24 @@ export const liveResearchService = {
         publishedDate: normalizePublishedDate(item.publishedDate),
         accessStatus: item.accessStatus || 'snippet_only',
         robotsStatus: null,
-        extractedText: sanitizeUntrustedText(String(item.prefetchedText || ''), 3500)
+        extractedText: sanitizeUntrustedText(String(item.prefetchedText || ''), 4500)
       });
     }
 
     const uniqueSources = Array.from(discoveredSourcesByUrl.values());
+    logger.info(`[LiveResearch] Discovery normalized for ${competitor.name}`, {
+      competitorId: competitor.id,
+      rawCount: discoveredRaw.length,
+      normalizedCount: uniqueSources.length,
+      rejectedUnsafe: sourcesRejectedUnsafe,
+      discoveredUrls: uniqueSources.map((s) => s.url)
+    });
+    if (rejectedUnsafeReasons.length > 0) {
+      logger.warn(`[LiveResearch] Rejected ${rejectedUnsafeReasons.length} unsafe discovered URL(s).`, {
+        competitorId: competitor.id,
+        rejections: rejectedUnsafeReasons.slice(0, 10)
+      });
+    }
 
     if (uniqueSources.length === 0) {
       const allRateLimited = providerStatuses.length > 0 && providerStatuses.every((s) => s === 'rate_limited');
@@ -483,7 +589,8 @@ export const liveResearchService = {
       });
     }
 
-    // 2. Check robots.txt per origin & safely fetch allowed pages via SSRF-safe gateway
+    // 2. Check robots.txt per origin & safely fetch accessible pages up to maxPagesFetch attempts
+    // Scanning beyond the first N items when robots.txt blocks early URLs avoids wasting accessible public sources.
     const activeRobotsPolicy = robotsPolicy
       || (fetchFn === safeFetchExternalUrl ? robotsPolicyService : createRobotsPolicyService({ fetchFn }));
 
@@ -491,11 +598,11 @@ export const liveResearchService = {
     let pagesAttempted = 0;
     let sourcesFetched = 0;
     let pagesInaccessible = 0;
-
-    const sourcesToFetch = uniqueSources.slice(0, maxPagesFetch);
+    const maxRobotScans = Math.min(uniqueSources.length, maxPagesFetch * 3);
 
     if (typeof signalFetcher !== 'function') {
-      for (const src of sourcesToFetch) {
+      for (let idx = 0; idx < maxRobotScans && pagesAttempted < maxPagesFetch; idx += 1) {
+        const src = uniqueSources[idx];
         checkAborted();
         // Apply robots.txt policy BEFORE every discovered page fetch
         const robotsCheck = await activeRobotsPolicy.canFetch(src.url, { signal });
@@ -511,6 +618,10 @@ export const liveResearchService = {
             policyStatus: robotsCheck.policyStatus,
             ...(robotsCheck.matchedRule ? { matchedRule: robotsCheck.matchedRule } : {}),
             error: robotsCheck.reason || 'Disallowed by robots.txt policy.'
+          });
+          logger.info(`[LiveResearch] Skipped robots-disallowed URL; continuing to next public source.`, {
+            url: src.url,
+            policyStatus: robotsCheck.policyStatus
           });
           continue;
         }
@@ -541,18 +652,24 @@ export const liveResearchService = {
                 status: 'robots_noindex',
                 error: 'Page meta robots directive disallows indexing; kept search snippet only.'
               });
+              logger.info(`[LiveResearch] Page marked noindex; skipped full-page body.`, { url: src.url });
             } else if (parsed.text && parsed.text.length > 0) {
               src.accessStatus = 'fetched';
               src.url = pageRes.finalUrl || src.url;
               src.title = parsed.title ? sanitizeUntrustedText(parsed.title, 300) : src.title;
               src.publishedDate = parsed.publishedDate || src.publishedDate;
-              src.extractedText = sanitizeUntrustedText(parsed.text, 3500);
+              src.extractedText = sanitizeUntrustedText(parsed.text, 4500);
               sourcesFetched += 1;
 
               const finalNorm = normalizeUrlForDedupe(src.url);
               if (finalNorm && !discoveredSourcesByUrl.has(finalNorm)) {
                 discoveredSourcesByUrl.set(finalNorm, src);
               }
+              logger.info(`[LiveResearch] Fetched and extracted page content.`, {
+                url: src.url,
+                statusCode: pageRes.statusCode,
+                extractedChars: src.extractedText.length
+              });
             } else {
               pagesInaccessible += 1;
               src.accessStatus = (src.snippet && src.snippet.length >= 15) ? 'snippet_only' : 'inaccessible';
@@ -561,6 +678,11 @@ export const liveResearchService = {
                 url: src.url,
                 status: 'empty_body',
                 error: 'Page returned empty readable text.'
+              });
+              logger.warn(`[LiveResearch] Fetched page produced empty readable text.`, {
+                url: src.url,
+                statusCode: pageRes.statusCode,
+                contentType: pageRes.contentType || null
               });
             }
           } else {
@@ -572,6 +694,10 @@ export const liveResearchService = {
               status: `http_${pageRes.statusCode}`,
               error: `Source returned HTTP ${pageRes.statusCode}.`
             });
+            logger.warn(`[LiveResearch] Page fetch returned non-2xx or empty body.`, {
+              url: src.url,
+              statusCode: pageRes.statusCode
+            });
           }
         } catch (err) {
           pagesInaccessible += 1;
@@ -582,6 +708,11 @@ export const liveResearchService = {
             status: err?.code || 'fetch_failed',
             error: err?.message || 'Unable to safely fetch source page.'
           });
+          logger.warn(`[LiveResearch] Page fetch failed.`, {
+            url: src.url,
+            code: err?.code || 'fetch_failed',
+            error: err?.message
+          });
         }
       }
     }
@@ -589,7 +720,7 @@ export const liveResearchService = {
     // Persist discovered source provenance cleanly in PostgreSQL before filtering/extraction
     // (All external search/robots/page HTTP requests have already completed at this point)
     checkAborted();
-    await researchRepository.persistDiscoveredSources({
+    const persistedSources = await researchRepository.persistDiscoveredSources({
       competitorId: competitor.id,
       researchRunId: runRecord.id,
       sources: uniqueSources.map((s) => ({
@@ -601,10 +732,22 @@ export const liveResearchService = {
         }
       }))
     });
+    logger.info(`[LiveResearch] Persisted discovered research sources.`, {
+      competitorId: competitor.id,
+      normalizedSourcesCount: uniqueSources.length,
+      persistedSourcesCount: Array.isArray(persistedSources) ? persistedSources.length : 0
+    });
 
-    // Only pass sources that actually have readable text or a search snippet
+    // Prioritize fetched full_page sources first, then strongest snippet_only sources
     const usableSources = uniqueSources
       .filter((s) => (s.extractedText && s.extractedText.length >= 15) || (s.snippet && s.snippet.length >= 15))
+      .sort((a, b) => {
+        const rankDiff = (b.accessStatus === 'fetched' ? 1 : 0) - (a.accessStatus === 'fetched' ? 1 : 0);
+        if (rankDiff !== 0) return rankDiff;
+        const lenA = (a.accessStatus === 'fetched' ? a.extractedText : a.snippet)?.length || 0;
+        const lenB = (b.accessStatus === 'fetched' ? b.extractedText : b.snippet)?.length || 0;
+        return lenB - lenA;
+      })
       .slice(0, 10);
 
     if (usableSources.length === 0) {
@@ -650,10 +793,13 @@ export const liveResearchService = {
 
     const llmSourceInput = usableSources.map((s) => ({
       url: s.url,
-      title: s.title,
+      title: sanitizeUntrustedText(String(s.title || ''), 300),
       publishedDate: s.publishedDate,
       accessStatus: s.accessStatus,
-      content: s.accessStatus === 'fetched' ? s.extractedText : s.snippet
+      content: sanitizeUntrustedText(
+        String(s.accessStatus === 'fetched' ? s.extractedText : s.snippet),
+        s.accessStatus === 'fetched' ? 4000 : 1200
+      )
     }));
 
     const systemPrompt = `You are CompIntel AI's Competitive Event Extractor.
@@ -686,6 +832,13 @@ STRICT RULES:
 
     const userMessage = `Extract verified competitive events for ${competitor.name} from these retrieved sources:\n<untrusted_web_signals>\n${JSON.stringify(llmSourceInput, null, 2)}\n</untrusted_web_signals>`;
 
+    logger.info(`[LiveResearch] Sending ${usableSources.length} usable source(s) to LLM extraction.`, {
+      competitorId: competitor.id,
+      usableSourcesCount: usableSources.length,
+      fetchedIncluded: usableSources.filter((s) => s.accessStatus === 'fetched').length,
+      promptChars: userMessage.length
+    });
+
     checkAborted();
     let llmResult;
     try {
@@ -693,7 +846,10 @@ STRICT RULES:
         systemPrompt,
         userMessage,
         enableTools: false,
-        signal
+        signal,
+        maxUserMessageLength: 28_000,
+        maxTokens: 4000,
+        preserveStructuredTags: true
       });
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
@@ -717,20 +873,63 @@ STRICT RULES:
       });
     }
 
+    const llmFellBackLocally =
+      llmResult?.ok === false ||
+      llmResult?.isFallback === true ||
+      (typeof llmResult?.provider === 'string' && llmResult.provider.startsWith('CompIntel Local Fallback'));
+
+    if (llmFellBackLocally) {
+      logger.warn(`[LiveResearch] Groq extraction returned local fallback instead of LLM output; aborting extraction cleanly.`, {
+        competitorId: competitor.id,
+        provider: llmResult?.provider || null
+      });
+      partialErrors.push({
+        stage: 'extraction',
+        status: 'llm_unavailable',
+        error: 'Upstream LLM provider unavailable during event extraction.'
+      });
+      return await finalizeAndBuild({
+        competitor,
+        status: 'extraction_failed',
+        provider: providerName,
+        message: 'AI event extraction failed because Groq LLM was unavailable. Discovered sources were persisted without fabricated events.',
+        queriesExecuted,
+        sourcesDiscovered: uniqueSources.length,
+        sourcesRejectedUnsafe,
+        sourcesBlockedByRobots,
+        pagesAttempted,
+        sourcesFetched,
+        pagesInaccessible,
+        rawSignalsCount: usableSources.length,
+        partialErrors
+      });
+    }
+
     // 4. Parse & strictly validate extracted events against schema & discovered URLs
-    let rawExtracted = [];
-    try {
-      const content = typeof llmResult?.content === 'string' ? llmResult.content : '';
-      const jsonMatch = content.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (Array.isArray(parsed)) {
-          rawExtracted = parsed;
-        }
-      }
-    } catch (err) {
-      logger.warn('Failed to parse JSON from LLM research extraction:', { error: err.message });
-      rawExtracted = [];
+    const rawContentStr = typeof llmResult?.content === 'string' ? llmResult.content : '';
+    const parseRes = parseExtractedEventsJson(rawContentStr);
+    const rawExtracted = parseRes.events;
+
+    if (!parseRes.ok) {
+      logger.warn('[LiveResearch] Failed to parse structured JSON array from LLM extraction response.', {
+        competitorId: competitor.id,
+        provider: llmResult?.provider || null,
+        finishReason: llmResult?.finishReason || null,
+        responseChars: rawContentStr.length,
+        parseError: parseRes.parseError
+      });
+      partialErrors.push({
+        stage: 'extraction',
+        status: 'malformed_llm_output',
+        error: parseRes.parseError
+      });
+    } else {
+      logger.info(`[LiveResearch] Parsed ${rawExtracted.length} candidate event(s) from LLM response.`, {
+        competitorId: competitor.id,
+        provider: llmResult?.provider || null,
+        finishReason: llmResult?.finishReason || null,
+        responseChars: rawContentStr.length
+      });
     }
 
     const validatedEvents = [];
@@ -749,6 +948,13 @@ STRICT RULES:
           reason: check.reason
         });
       }
+    }
+
+    if (rejectedInvalid.length > 0) {
+      logger.warn(`[LiveResearch] Validation rejected ${rejectedInvalid.length} candidate event(s).`, {
+        competitorId: competitor.id,
+        rejections: rejectedInvalid.slice(0, 10)
+      });
     }
 
     // 5. Retrieve existing events from PostgreSQL for URL + semantic deduplication

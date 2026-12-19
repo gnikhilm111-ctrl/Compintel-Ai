@@ -8,6 +8,7 @@
  */
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
+import { logger } from '../utils/logger.js';
 import { buildAgentExecutionResult, validateMarketIntelligenceOutput } from './schemas.js';
 
 function isOlderThanDays(dateStr, days = 30) {
@@ -177,6 +178,13 @@ export const marketIntelligenceAgent = {
     const warnings = [];
     const limitations = [];
 
+    logger.info('[AgentInput] MarketIntelligenceAgent invoked', {
+      competitorId: competitor.id,
+      analysisRunId,
+      findingsCount: findings.length,
+      sourceIdsCount: validSourceIdSet.size
+    });
+
     if (!evidenceAssessment) {
       warnings.push('EvidenceAnalystAgent output was unavailable; MarketIntelligenceAgent relied on unrated persisted findings.');
     }
@@ -207,13 +215,13 @@ export const marketIntelligenceAgent = {
       );
       return buildAgentExecutionResult({
         agentName: 'MarketIntelligenceAgent',
-        status: 'completed',
+        status: 'skipped',
         competitorId: competitor.id,
         analysisRunId,
         durationMs: Date.now() - startMs,
         attemptCount: 1,
         warnings,
-        limitations: ['Insufficient persisted evidence for market intelligence.'],
+        limitations: ['Skipped: insufficient persisted evidence for market intelligence.'],
         output: emptyOut.data
       });
     }
