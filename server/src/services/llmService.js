@@ -96,7 +96,14 @@ export function classifyGroqError(err) {
     return { category: 'timeout_or_abort', status, retryNextModel: false, safeMessage: 'Groq request timed out or was cancelled.' };
   }
   if (status && status >= 400 && status < 500 && status !== 404) {
-    return { category: 'client_error', status, retryNextModel: false, safeMessage: `Groq rejected request (HTTP ${status}).` };
+    const isUnsupportedResponseFormat = /response_format|json_object|json_schema|structured output/i.test(msg);
+    return {
+      category: isUnsupportedResponseFormat ? 'unsupported_response_format' : 'client_error',
+      status,
+      retryNextModel: false,
+      unsupportedResponseFormat: isUnsupportedResponseFormat,
+      safeMessage: `Groq rejected request (HTTP ${status}).`
+    };
   }
   return {
     category: status === 404 ? 'model_unavailable' : 'transient_or_model_error',
@@ -177,7 +184,8 @@ export const llmService = {
     timeoutMs = null,
     maxUserMessageLength = 2000,
     maxTokens = 2500,
-    preserveStructuredTags = false
+    preserveStructuredTags = false,
+    responseFormat = null
   }) => {
     if (signal?.aborted) {
       const abortErr = new Error('LLM completion aborted before execution.');
@@ -197,6 +205,12 @@ export const llmService = {
     const effectiveMaxTokens = Number.isFinite(Number(maxTokens))
       ? Math.min(Math.max(Number(maxTokens), 256), 8192)
       : 2500;
+    const effectiveResponseFormat =
+      responseFormat &&
+      typeof responseFormat === 'object' &&
+      (responseFormat.type === 'json_object' || responseFormat.type === 'json_schema')
+        ? responseFormat
+        : null;
     const sanitizedMemories = Array.isArray(memoryContext)
       ? memoryContext.map((m) => sanitizePromptMetadata(m))
       : [];
@@ -270,9 +284,9 @@ ${sanitizedMemories.length > 0
           }
 
           try {
-            logger.info(`Sending request to Groq API via official groq-sdk (model: "${targetModel}", tools: ${toolsOptedIn})...`);
+            logger.info(`Sending request to Groq API via official groq-sdk (model: "${targetModel}", tools: ${toolsOptedIn}, jsonMode: ${Boolean(effectiveResponseFormat)})...`);
 
-            const requestParams = {
+            const baseRequestParams = {
               model: targetModel,
               messages,
               temperature: 0.2,
@@ -280,8 +294,8 @@ ${sanitizedMemories.length > 0
             };
 
             if (toolsOptedIn && activeSchemas.length > 0) {
-              requestParams.tools = activeSchemas;
-              requestParams.tool_choice = 'auto';
+              baseRequestParams.tools = activeSchemas;
+              baseRequestParams.tool_choice = 'auto';
             }
 
             const sdkRequestOpts = {
@@ -290,7 +304,33 @@ ${sanitizedMemories.length > 0
               maxRetries: 0
             };
 
-            const response = await groq.chat.completions.create(requestParams, sdkRequestOpts);
+            let usedJsonMode = Boolean(effectiveResponseFormat);
+            let jsonModeFallbackUsed = false;
+            let response;
+            try {
+              const requestParams = usedJsonMode
+                ? { ...baseRequestParams, response_format: effectiveResponseFormat }
+                : baseRequestParams;
+              response = await groq.chat.completions.create(requestParams, sdkRequestOpts);
+            } catch (reqErr) {
+              const reqClass = classifyGroqError(reqErr);
+              const retryRemainingMs = deadlineAt - Date.now();
+              if (usedJsonMode && reqClass.unsupportedResponseFormat && !callAbortController.signal.aborted && retryRemainingMs >= 1000) {
+                logger.warn(`Groq model "${targetModel}" rejected response_format; retrying same model once without response_format.`, {
+                  status: reqClass.status
+                });
+                usedJsonMode = false;
+                jsonModeFallbackUsed = true;
+                response = await groq.chat.completions.create(baseRequestParams, {
+                  signal: callAbortController.signal,
+                  timeout: Math.max(250, retryRemainingMs),
+                  maxRetries: 0
+                });
+              } else {
+                throw reqErr;
+              }
+            }
+
             const firstChoice = response.choices?.[0];
             const finishReason = firstChoice?.finish_reason || null;
             const responseMessage = firstChoice?.message;
@@ -381,13 +421,16 @@ ${sanitizedMemories.length > 0
               throw emptyErr;
             }
 
-            logger.info(`Groq API response received (model: "${targetModel}", finishReason: "${finishReason}", chars: ${extractedContent.length}).`);
+            logger.info(`Groq API response received (model: "${targetModel}", finishReason: "${finishReason}", chars: ${extractedContent.length}, jsonMode: ${usedJsonMode}).`);
             return {
               ok: true,
               content: extractedContent,
               provider: `Groq SDK (${targetModel})`,
-              model: targetModel,
+              model: response.model || targetModel,
               finishReason,
+              jsonModeRequested: Boolean(effectiveResponseFormat),
+              jsonModeUsed: usedJsonMode,
+              jsonModeFallbackUsed,
               usage: response.usage || null
             };
           } catch (modelErr) {
