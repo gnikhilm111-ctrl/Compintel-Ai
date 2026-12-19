@@ -230,22 +230,28 @@ export const marketIntelligenceAgent = {
       (evidenceAssessment?.assessments || []).map((a) => [a.eventId, a.rating])
     );
 
-    const evidenceSummary = findings.slice(0, 15).map((f) => ({
+    const evidenceSummary = findings.slice(0, 12).map((f) => ({
       eventId: f.eventId,
       sourceId: f.sourceId,
       category: f.category,
       title: f.title,
-      description: f.description,
+      description: String(f.description || '').slice(0, 260),
       eventDate: f.eventDate,
       publicationDate: f.publicationDate,
       evidenceQuality: f.evidenceQuality,
       evidenceRating: ratingsByEventId.get(f.eventId) || 'Unverified'
     }));
 
+    // Avoid sending duplicate Hindsight copies of the exact same events already in evidenceSummary
+    const seenEventTitles = new Set(evidenceSummary.map((e) => String(e.title || '').toLowerCase().trim()));
     const isolatedMemories = Array.isArray(hindsightContext)
       ? hindsightContext
           .filter((m) => m && String(m.competitorId || '').toLowerCase() === competitor.id.toLowerCase())
-          .slice(0, 8)
+          .filter((m) => {
+            const titleKey = String(m.title || '').toLowerCase().trim();
+            return !titleKey || !seenEventTitles.has(titleKey);
+          })
+          .slice(0, 4)
       : [];
 
     const systemPrompt = `You are CompIntel AI's Market Intelligence Agent.
@@ -371,6 +377,7 @@ STRICT RULES:
         supportingSourceIds: Array.from(validSourceIdSet),
         warnings,
         error: exec.error,
+        providerDiagnostics: exec.diagnostics || null,
         output: null
       });
     }
@@ -389,6 +396,7 @@ STRICT RULES:
         durationMs: Date.now() - startMs,
         attemptCount: exec.attemptCount,
         error: validated.reason,
+        providerDiagnostics: exec.diagnostics || null,
         output: null
       });
     }
@@ -420,6 +428,7 @@ STRICT RULES:
       supportingSourceIds: usedSourceIds,
       warnings,
       limitations: [...limitations, ...validated.data.limitations],
+      providerDiagnostics: exec.diagnostics || null,
       output: guarded
     });
   }

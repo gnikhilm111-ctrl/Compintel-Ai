@@ -252,6 +252,7 @@ STRICT RULES:
         warnings: [`LLM evidence critique failed (${exec.error}); retained deterministic provenance rubric baseline.`],
         limitations: ['Deep semantic claim-vs-excerpt audit unavailable due to LLM failure.'],
         error: exec.error,
+        providerDiagnostics: exec.diagnostics || null,
         output: fallbackValidated.data
       });
     }
@@ -311,6 +312,7 @@ STRICT RULES:
         supportingEventIds: Array.from(validEventIdSet),
         supportingSourceIds: Array.from(validSourceIdSet),
         error: validated.reason,
+        providerDiagnostics: exec.diagnostics || null,
         output: null
       });
     }
@@ -332,6 +334,7 @@ STRICT RULES:
       })),
       warnings,
       limitations,
+      providerDiagnostics: exec.diagnostics || null,
       output: validated.data
     });
   }

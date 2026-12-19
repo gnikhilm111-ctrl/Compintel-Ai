@@ -68,20 +68,19 @@ export const multiAgentStrategyAgent = {
 
     const contextPayload = {
       objective: analysisObjective,
-      findings: findings.slice(0, 12).map((f) => ({
+      findings: findings.slice(0, 10).map((f) => ({
         eventId: f.eventId,
         sourceId: f.sourceId,
         title: f.title,
         category: f.category,
-        description: f.description,
+        description: String(f.description || '').slice(0, 240),
         evidenceQuality: f.evidenceQuality,
         eventDate: f.eventDate,
         publicationDate: f.publicationDate
       })),
-      evidenceRatings: (evidenceAssessment?.assessments || []).slice(0, 12).map((a) => ({
+      evidenceRatings: (evidenceAssessment?.assessments || []).slice(0, 10).map((a) => ({
         eventId: a.eventId,
-        rating: a.rating,
-        unsupportedClaims: a.unsupportedClaims
+        rating: a.rating
       })),
       movements: marketIntelligence?.movements || [],
       marketTrends: marketIntelligence?.trends || [],
@@ -155,6 +154,7 @@ STRICT RULES:
         attemptCount: exec.attemptCount,
         warnings,
         error: exec.error,
+        providerDiagnostics: exec.diagnostics || null,
         output: null
       });
     }
@@ -179,6 +179,7 @@ STRICT RULES:
         durationMs: Date.now() - startMs,
         attemptCount: exec.attemptCount,
         error: validated.reason,
+        providerDiagnostics: exec.diagnostics || null,
         output: null
       });
     }
@@ -203,6 +204,7 @@ STRICT RULES:
       supportingSourceIds: usedSourceIds,
       warnings,
       limitations: [...limitations, ...validated.data.limitations],
+      providerDiagnostics: exec.diagnostics || null,
       output: validated.data
     });
   }

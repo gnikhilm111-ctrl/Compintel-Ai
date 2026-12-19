@@ -560,7 +560,8 @@ export function buildAgentExecutionResult({
   limitations = [],
   warnings = [],
   error = null,
-  output = null
+  output = null,
+  providerDiagnostics = null
 }) {
   const safeStatus = ALLOWED_AGENT_STATUSES.includes(status) ? status : 'failed';
   return deepFreeze({
@@ -577,6 +578,7 @@ export function buildAgentExecutionResult({
     limitations: cleanStrArray(limitations, 25, 400),
     warnings: cleanStrArray(warnings, 25, 400),
     error: error ? cleanStr(error, 400) : null,
+    ...(providerDiagnostics ? { providerDiagnostics } : {}),
     generatedAt: new Date().toISOString(),
     output
   });

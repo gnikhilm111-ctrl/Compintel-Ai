@@ -147,6 +147,14 @@ export const intelligenceOrchestrator = {
     const agentExecutions = [];
 
     const persistExec = async (order, result) => {
+      const persistedOutput = result.output
+        ? (result.providerDiagnostics
+            ? { ...result.output, providerDiagnostics: result.providerDiagnostics }
+            : result.output)
+        : (result.providerDiagnostics
+            ? { providerDiagnostics: result.providerDiagnostics }
+            : null);
+
       const saved = await analysisRepository.recordAgentExecution({
         analysisRunId: runRecord.id,
         competitorId: competitor.id,
@@ -158,7 +166,7 @@ export const intelligenceOrchestrator = {
         supportingEventIds: result.supportingEventIds,
         supportingSourceIds: result.supportingSourceIds,
         evidenceReferences: result.evidenceReferences,
-        structuredOutput: result.output,
+        structuredOutput: persistedOutput,
         warnings: result.warnings,
         limitations: result.limitations,
         error: result.error
@@ -175,7 +183,7 @@ export const intelligenceOrchestrator = {
       ]);
 
       const researchTimeoutMs = options.researchTimeoutMs ?? parseBoundedBudgetMs(process.env.RESEARCH_AGENT_TIMEOUT_MS, 60_000, 5_000, 120_000);
-      const agentTimeoutMs = options.agentTimeoutMs ?? parseBoundedBudgetMs(process.env.AGENT_TASK_TIMEOUT_MS, 25_000, 3_000, 60_000);
+      const agentTimeoutMs = options.agentTimeoutMs ?? parseBoundedBudgetMs(process.env.AGENT_TASK_TIMEOUT_MS, 30_000, 3_000, 60_000);
 
       const [researchResult, hindsightRes] = await Promise.all([
         agents.research.execute({
@@ -445,7 +453,8 @@ export const intelligenceOrchestrator = {
           durationMs: a.durationMs,
           attemptCount: a.attemptCount,
           warnings: a.warnings,
-          error: a.error
+          error: a.error,
+          ...(a.providerDiagnostics ? { providerDiagnostics: a.providerDiagnostics } : {})
         };
       }
 

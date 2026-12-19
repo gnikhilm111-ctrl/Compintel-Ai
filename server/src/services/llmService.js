@@ -75,40 +75,188 @@ export function getGroqClient() {
   return cachedGroq;
 }
 
+function getHeaderCaseInsensitive(headers, targetName) {
+  if (!headers) return null;
+  const targetLower = targetName.toLowerCase();
+  if (typeof headers.get === 'function') {
+    return headers.get(targetName) ?? headers.get(targetLower) ?? null;
+  }
+  if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === targetLower) return v;
+    }
+  }
+  return null;
+}
+
+function parseDurationStringMs(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const str = String(raw).trim().toLowerCase();
+  if (!str) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const secs = Number(str);
+    return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 1000) : null;
+  }
+
+  let totalMs = 0;
+  let matched = false;
+  const regex = /(\d+(?:\.\d+)?)\s*(ms|s|m|h)/g;
+  let m;
+  while ((m = regex.exec(str)) !== null) {
+    matched = true;
+    const val = Number(m[1]);
+    if (!Number.isFinite(val)) continue;
+    if (m[2] === 'ms') totalMs += val;
+    else if (m[2] === 's') totalMs += val * 1000;
+    else if (m[2] === 'm') totalMs += val * 60_000;
+    else if (m[2] === 'h') totalMs += val * 3_600_000;
+  }
+  if (matched) return Math.round(totalMs);
+
+  const parsedDate = Date.parse(String(raw));
+  if (!Number.isNaN(parsedDate)) {
+    return Math.max(0, parsedDate - Date.now());
+  }
+  return null;
+}
+
+/**
+ * Extracts exact retry delay in milliseconds from Retry-After /
+ * x-ratelimit-reset-tokens / x-ratelimit-reset-requests headers or Groq 429
+ * error text ("Please try again in X.XXs"). Defensive ceiling: 600,000ms (10m).
+ */
+export function parseRetryAfterMs(headers = null, message = '') {
+  const retryAfterRaw = getHeaderCaseInsensitive(headers, 'retry-after');
+  const resetTokensRaw = getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens');
+  const resetRequestsRaw = getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests');
+
+  const candidates = [
+    parseDurationStringMs(retryAfterRaw),
+    parseDurationStringMs(resetTokensRaw),
+    parseDurationStringMs(resetRequestsRaw)
+  ];
+
+  const msgMatch = String(message || '').match(/try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+)/i);
+  if (msgMatch) {
+    candidates.push(parseDurationStringMs(msgMatch[1]));
+  }
+
+  for (const ms of candidates) {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+      return Math.min(ms, 600_000);
+    }
+  }
+  return null;
+}
+
 /**
  * Classifies Groq SDK / HTTP errors so non-model-specific failures
- * (invalid credentials, permissions, quota/rate limits, abort/timeout)
- * never trigger wasteful secondary model retries.
+ * (invalid credentials, permissions, quota/rate limits, 400 client errors, abort/timeout)
+ * expose actionable retryability & diagnostic categories without exposing secrets.
  */
 export function classifyGroqError(err) {
   const status = Number(err?.status ?? err?.statusCode ?? err?.error?.status ?? 0) || null;
   const code = err?.code || err?.error?.code || null;
+  const errorType = err?.type || err?.error?.type || null;
   const name = err?.name || '';
   const msg = String(err?.message || '');
+  const headers = err?.headers || null;
 
   if (status === 401 || status === 403) {
-    return { category: 'auth_error', status, retryNextModel: false, safeMessage: `Groq authentication rejected (HTTP ${status}).` };
+    return {
+      category: 'auth_error',
+      status,
+      retryable: false,
+      retryNextModel: false,
+      retryAfterMs: null,
+      safeMessage: `Groq authentication rejected (HTTP ${status}).`
+    };
   }
   if (status === 429) {
-    return { category: 'rate_limit', status, retryNextModel: false, safeMessage: 'Groq API rate limit exceeded (HTTP 429).' };
+    const codeAndType = `${code || ''} ${errorType || ''}`;
+    const isPermanentQuotaCode = /insufficient_quota|billing_hard_limit|quota_exceeded/i.test(codeAndType);
+    const isHardBillingOrQuota = /exceeded your current quota|billing|insufficient_quota|credit.*balance|credit.*exhaust|payment.*required|subscription.*limit/i.test(msg);
+    const isDailyQuota = /tokens per day|requests per day|daily limit|\bTPD\b|\bRPD\b/i.test(msg);
+    const isTemporaryWindowMsg = /\b(TPM|RPM)\b|tokens per minute|requests per minute|rate_limit_exceeded|rate limit reached/i.test(`${codeAndType} ${msg}`);
+
+    if (isPermanentQuotaCode || isHardBillingOrQuota || (isDailyQuota && !isTemporaryWindowMsg)) {
+      return {
+        category: 'quota_exhausted',
+        status,
+        retryable: false,
+        retryNextModel: false,
+        retryAfterMs: null,
+        safeMessage: 'Groq account quota exhausted (HTTP 429).'
+      };
+    }
+    const retryAfterMs = parseRetryAfterMs(headers, msg);
+    return {
+      category: 'rate_limit',
+      status,
+      retryable: true,
+      retryNextModel: false,
+      retryAfterMs,
+      safeMessage: retryAfterMs
+        ? `Groq API rate limit exceeded (HTTP 429, retryAfterMs=${retryAfterMs}).`
+        : 'Groq API rate limit exceeded (HTTP 429).'
+    };
   }
-  if (name === 'AbortError' || name === 'APIConnectionTimeoutError' || code === 'ABORT_ERR' || /timed?\s*out|aborted/i.test(msg)) {
-    return { category: 'timeout_or_abort', status, retryNextModel: false, safeMessage: 'Groq request timed out or was cancelled.' };
+  if (name === 'AbortError' || name === 'APIConnectionTimeoutError' || code === 'ABORT_ERR' || status === 408 || /timed?\s*out|aborted/i.test(msg)) {
+    return {
+      category: 'timeout_or_abort',
+      status,
+      retryable: false,
+      retryNextModel: false,
+      retryAfterMs: null,
+      safeMessage: 'Groq request timed out or was cancelled.'
+    };
   }
   if (status && status >= 400 && status < 500 && status !== 404) {
-    const isUnsupportedResponseFormat = /response_format|json_object|json_schema|structured output/i.test(msg);
+    const isUnsupportedResponseFormat = /response_format|json_object|json_schema|structured output|json_validate_failed|failed to validate json/i.test(`${code || ''} ${msg}`);
     return {
-      category: isUnsupportedResponseFormat ? 'unsupported_response_format' : 'client_error',
+      category: isUnsupportedResponseFormat ? 'unsupported_response_format' : 'invalid_request',
       status,
+      retryable: false,
       retryNextModel: false,
+      retryAfterMs: null,
       unsupportedResponseFormat: isUnsupportedResponseFormat,
       safeMessage: `Groq rejected request (HTTP ${status}).`
     };
   }
+  if (
+    name === 'APIConnectionError' ||
+    code === 'NETWORK_ERROR' ||
+    code === 'ECONNRESET' ||
+    code === 'ENOTFOUND' ||
+    code === 'ETIMEDOUT' ||
+    /connection error|fetch failed|network/i.test(msg)
+  ) {
+    return {
+      category: 'network_error',
+      status,
+      retryable: true,
+      retryNextModel: true,
+      retryAfterMs: null,
+      safeMessage: 'Groq network connection failed.'
+    };
+  }
+  if (status === 404) {
+    return {
+      category: 'model_unavailable',
+      status,
+      retryable: true,
+      retryNextModel: true,
+      retryAfterMs: null,
+      safeMessage: 'Groq model unavailable (HTTP 404).'
+    };
+  }
   return {
-    category: status === 404 ? 'model_unavailable' : 'transient_or_model_error',
+    category: status && status >= 500 ? 'provider_server_error' : 'upstream_error',
     status,
+    retryable: true,
     retryNextModel: true,
+    retryAfterMs: null,
     safeMessage: status ? `Groq upstream error (HTTP ${status}).` : 'Groq upstream request failed.'
   };
 }
@@ -275,6 +423,10 @@ ${sanitizedMemories.length > 0
         const candidateModels = getGroqCandidateModels();
         let lastError = null;
         let lastClassification = null;
+        let lastModelTried = candidateModels[0] || null;
+        let lastRequestDurationMs = 0;
+        let lastFinishReason = null;
+        let lastUsage = null;
 
         for (let idx = 0; idx < candidateModels.length; idx += 1) {
           const targetModel = candidateModels[idx];
@@ -282,6 +434,9 @@ ${sanitizedMemories.length > 0
           if (callAbortController.signal.aborted || remainingMs < (idx > 0 ? 1500 : 250)) {
             break;
           }
+
+          lastModelTried = targetModel;
+          const reqStartedAt = Date.now();
 
           try {
             logger.info(`Sending request to Groq API via official groq-sdk (model: "${targetModel}", tools: ${toolsOptedIn}, jsonMode: ${Boolean(effectiveResponseFormat)})...`);
@@ -334,6 +489,9 @@ ${sanitizedMemories.length > 0
             const firstChoice = response.choices?.[0];
             const finishReason = firstChoice?.finish_reason || null;
             const responseMessage = firstChoice?.message;
+            lastRequestDurationMs = Date.now() - reqStartedAt;
+            lastFinishReason = finishReason;
+            lastUsage = response.usage || null;
 
             if (toolsOptedIn && responseMessage?.tool_calls && responseMessage.tool_calls.length > 0) {
               logger.info(`Groq SDK requested ${responseMessage.tool_calls.length} read-only tool execution(s).`);
@@ -427,6 +585,8 @@ ${sanitizedMemories.length > 0
               content: extractedContent,
               provider: `Groq SDK (${targetModel})`,
               model: response.model || targetModel,
+              httpStatus: 200,
+              requestDurationMs: lastRequestDurationMs,
               finishReason,
               jsonModeRequested: Boolean(effectiveResponseFormat),
               jsonModeUsed: usedJsonMode,
@@ -434,11 +594,13 @@ ${sanitizedMemories.length > 0
               usage: response.usage || null
             };
           } catch (modelErr) {
+            lastRequestDurationMs = Date.now() - reqStartedAt;
             lastError = modelErr;
             lastClassification = classifyGroqError(modelErr);
             if (!lastClassification.retryNextModel) {
               logger.warn(`Groq model "${targetModel}" failed with non-retryable ${lastClassification.category}; skipping fallback model.`, {
                 status: lastClassification.status,
+                retryAfterMs: lastClassification.retryAfterMs ?? null,
                 error: lastClassification.safeMessage
               });
               break;
@@ -457,9 +619,32 @@ ${sanitizedMemories.length > 0
           logger.error('Groq SDK request failed; falling back to honest local summary.', {
             category: lastClassification?.category || 'error',
             status: lastClassification?.status || null,
+            retryable: Boolean(lastClassification?.retryable),
+            retryAfterMs: lastClassification?.retryAfterMs ?? null,
             error: lastClassification?.safeMessage || 'Groq failure'
           });
         }
+        const localSummary = await buildHonestLocalSummary(safeQuestion, sanitizedMemories, sanitizedCompetitorData);
+        return {
+          ok: false,
+          isFallback: true,
+          content: localSummary.analysis,
+          provider: `CompIntel Local Fallback (${localSummary.toolName})`,
+          toolResult: localSummary.toolResult,
+          usage: null,
+          errorDetails: {
+            provider: 'Groq SDK',
+            model: lastModelTried,
+            httpStatus: lastClassification?.status ?? null,
+            errorCategory: lastClassification?.category || 'upstream_error',
+            retryable: Boolean(lastClassification?.retryable),
+            retryAfterMs: lastClassification?.retryAfterMs ?? null,
+            requestDurationMs: lastRequestDurationMs,
+            finishReason: lastFinishReason,
+            tokenUsage: lastUsage,
+            safeMessage: lastClassification?.safeMessage || 'Groq upstream request failed.'
+          }
+        };
       } catch (err) {
         if (err?.name === 'AbortError' && signal?.aborted) {
           throw err;
@@ -470,6 +655,27 @@ ${sanitizedMemories.length > 0
           status: safeErr.status,
           error: safeErr.safeMessage
         });
+        const localSummary = await buildHonestLocalSummary(safeQuestion, sanitizedMemories, sanitizedCompetitorData);
+        return {
+          ok: false,
+          isFallback: true,
+          content: localSummary.analysis,
+          provider: `CompIntel Local Fallback (${localSummary.toolName})`,
+          toolResult: localSummary.toolResult,
+          usage: null,
+          errorDetails: {
+            provider: 'Groq SDK',
+            model: getConfiguredGroqModel(),
+            httpStatus: safeErr.status ?? null,
+            errorCategory: safeErr.category,
+            retryable: Boolean(safeErr.retryable),
+            retryAfterMs: safeErr.retryAfterMs ?? null,
+            requestDurationMs: 0,
+            finishReason: null,
+            tokenUsage: null,
+            safeMessage: safeErr.safeMessage
+          }
+        };
       } finally {
         clearTimeout(deadlineTimer);
         if (signal) {
@@ -488,7 +694,8 @@ ${sanitizedMemories.length > 0
       content: localSummary.analysis,
       provider: `CompIntel Local Fallback (${localSummary.toolName})`,
       toolResult: localSummary.toolResult,
-      usage: null
+      usage: null,
+      errorDetails: null
     };
   }
 };
