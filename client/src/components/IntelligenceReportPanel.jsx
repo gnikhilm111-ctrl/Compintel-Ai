@@ -21,6 +21,7 @@ function getRatingBadgeClass(rating) {
 
 function getAgentStatusClass(status) {
   if (status === 'completed') return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+  if (status === 'reused') return 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30';
   if (status === 'partial') return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
   if (status === 'skipped') return 'bg-slate-800 text-slate-400 border-slate-700';
   return 'bg-rose-500/15 text-rose-300 border-rose-500/30';
@@ -176,17 +177,17 @@ export default function IntelligenceReportPanel({
                 <div key={agentName} className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs space-y-1.5">
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-semibold text-slate-200 truncate">{agentName}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getAgentStatusClass(info.status)}`}>
+                    <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                      <span className={`px-2 py-0.5 rounded border text-[10px] font-mono uppercase ${getAgentStatusClass(info.status)}`}>
                         {info.status}
                       </span>
                       {isRetried && (
-                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono bg-sky-500/15 text-sky-300 border-sky-500/30">
+                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono uppercase bg-sky-500/15 text-sky-300 border-sky-500/30">
                           retried{retryCount > 0 ? ` ×${retryCount}` : ''}
                         </span>
                       )}
                       {isFallback && (
-                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono bg-amber-500/15 text-amber-300 border-amber-500/30">
+                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono uppercase bg-amber-500/15 text-amber-300 border-amber-500/30">
                           fallback
                         </span>
                       )}
@@ -196,6 +197,21 @@ export default function IntelligenceReportPanel({
                     {info.durationMs ?? 0}ms • attempts: {info.attemptCount ?? 1}
                     {waitMs > 0 ? ` • waited: ${waitMs}ms` : ''}
                   </div>
+                  {info.status === 'reused' && info.reusedEvidence && (
+                    <div className="text-[11px] text-cyan-300/90 space-y-0.5">
+                      <div>Reused {info.reusedEvidence.reusedEventCount} persisted event(s)</div>
+                      {info.reusedEvidence.originalCollectedAt && (
+                        <div className="text-slate-400">
+                          Collected: {new Date(info.reusedEvidence.originalCollectedAt).toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {info.freshResearchAttempted && info.researchTelemetry && (
+                    <div className="text-[11px] text-slate-300">
+                      Fresh ({info.researchTelemetry.provider || 'search'}): {info.researchTelemetry.sourcesDiscovered ?? 0} found • {info.researchTelemetry.pagesFetched ?? 0} fetched • {info.researchTelemetry.newEventsIndexed ?? 0} indexed
+                    </div>
+                  )}
                   {info.status === 'completed' && isRetried && lastErrStatus && (
                     <div className="text-[11px] text-sky-300/90">
                       Recovered after HTTP {lastErrStatus}{info.providerDiagnostics?.lastErrorCategory ? ` (${info.providerDiagnostics.lastErrorCategory})` : ''}
@@ -223,6 +239,20 @@ export default function IntelligenceReportPanel({
       {/* Structured Report View */}
       {report && (
         <div className="space-y-6 pt-2 border-t border-slate-800">
+          {report.status === 'partial' && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2 text-amber-300 font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>Partial Intelligence Report — Not all pipeline stages completed with LLM synthesis.</span>
+              </div>
+              {report.researchSummary?.reusedEvidence?.reused && (
+                <span className="text-[11px] font-mono text-cyan-300">
+                  Evidence Reused: {report.researchSummary.reusedEvidence.reusedEventCount} event(s)
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Warnings & Incomplete Analysis Indicators */}
           {(report.warnings?.length > 0 || report.unknownsAndLimitations?.length > 0) && (
             <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs">
@@ -258,36 +288,64 @@ export default function IntelligenceReportPanel({
               </div>
             ) : (
               <div className="space-y-2">
-                {report.verifiedObservations.map((obs) => (
-                  <div key={obs.eventId} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-white">{obs.title}</span>
-                      <div className="flex items-center gap-2">
-                        <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${getRatingBadgeClass(obs.evidenceRating)}`}>
-                          {obs.evidenceRating}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
-                          {obs.eventDate ? `Event: ${obs.eventDate}` : (obs.publicationDate ? `Published: ${obs.publicationDate}` : 'Date: Unspecified')}
-                        </span>
+                {report.verifiedObservations.map((obs) => {
+                  const dateBadgeText = obs.dateType === 'publication_date_discrepancy'
+                    ? `Published: ${obs.publicationDate || obs.eventDate || 'Unknown'} (text cites ${obs.referencedHistoricalYears?.join(', ') || 'historical year'})`
+                    : obs.eventDate
+                      ? `Event: ${obs.eventDate}`
+                      : obs.publicationDate
+                        ? `Published: ${obs.publicationDate}`
+                        : 'Date: Unspecified';
+                  const dateBadgeClass = obs.dateType === 'publication_date_discrepancy'
+                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                    : 'bg-slate-800 text-slate-300';
+
+                  return (
+                    <div key={obs.eventId} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-white">{obs.title}</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${getRatingBadgeClass(obs.evidenceRating)}`}>
+                            {obs.evidenceRating}
+                          </span>
+                          {obs.evidenceQuality && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800/90 text-slate-400 font-mono text-[10px]">
+                              {obs.evidenceQuality}
+                            </span>
+                          )}
+                          <span className={`px-2 py-0.5 rounded font-mono text-[10px] ${dateBadgeClass}`}>
+                            {dateBadgeText}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-slate-300">{obs.description}</p>
+                      {obs.ratingRationale && (
+                        <p className="text-[11px] text-slate-400 italic">{obs.ratingRationale}</p>
+                      )}
+                      {Array.isArray(obs.unsupportedClaims) && obs.unsupportedClaims.length > 0 && (
+                        <div className="text-[11px] text-amber-300/90 bg-amber-500/5 border border-amber-500/20 rounded-lg px-2.5 py-1.5 space-y-0.5">
+                          {obs.unsupportedClaims.map((claim, ci) => (
+                            <div key={ci}>• {claim}</div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                        <span className="font-mono">eventId: {obs.eventId}</span>
+                        {obs.sourceUrl && (
+                          <a
+                            href={obs.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-brand-400 hover:text-brand-300 underline"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Source</span>
+                          </a>
+                        )}
                       </div>
                     </div>
-                    <p className="text-slate-300">{obs.description}</p>
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
-                      <span className="font-mono">eventId: {obs.eventId}</span>
-                      {obs.sourceUrl && (
-                        <a
-                          href={obs.sourceUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-brand-400 hover:text-brand-300 underline"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Source</span>
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

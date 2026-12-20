@@ -23,6 +23,7 @@ import {
 import { alertEngineService } from '../services/alertEngineService.js';
 import { strategicGapAnalysisService } from '../services/strategicGapAnalysisService.js';
 import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
+import { assessFindingDateProvenance } from '../utils/validation.js';
 import { logger } from '../utils/logger.js';
 import {
   validateIntelligenceAnalysisRequest,
@@ -283,7 +284,7 @@ export const intelligenceOrchestrator = {
       }
 
       const activeFailures = agentExecutions.filter((a) => a.status === 'failed' || a.status === 'timed_out');
-      const anySuccess = agentExecutions.some((a) => a.status === 'completed' || a.status === 'partial');
+      const anySuccess = agentExecutions.some((a) => a.status === 'completed' || a.status === 'partial' || a.status === 'reused');
       const overallStatus = activeFailures.length === 0
         ? (agentExecutions.some((a) => a.status === 'partial') ? 'partial' : 'completed')
         : (anySuccess ? 'partial' : 'failed');
@@ -292,8 +293,15 @@ export const intelligenceOrchestrator = {
         (validatedEvidence?.assessments || []).map((a) => [a.eventId, a])
       );
 
+      const dateAuditById = new Map();
       const verifiedObservations = findings.map((f) => {
         const assessed = assessmentById.get(f.eventId);
+        const dateAudit = assessFindingDateProvenance(f);
+        dateAuditById.set(f.eventId, dateAudit);
+        const mergedUnsupportedClaims = Array.from(new Set([
+          ...(assessed?.unsupportedClaims || []),
+          ...(dateAudit.hasDateDiscrepancy && dateAudit.discrepancyReason ? [dateAudit.discrepancyReason] : [])
+        ]));
         return {
           eventId: f.eventId,
           sourceId: f.sourceId,
@@ -301,13 +309,15 @@ export const intelligenceOrchestrator = {
           title: f.title,
           category: f.category,
           description: f.description,
-          eventDate: f.eventDate,
+          eventDate: dateAudit.effectiveEventDate,
           publicationDate: f.publicationDate,
-          dateType: f.dateType,
+          dateType: dateAudit.effectiveDateType,
+          dateNote: dateAudit.discrepancyReason || null,
+          referencedHistoricalYears: dateAudit.referencedHistoricalYears,
           evidenceQuality: f.evidenceQuality,
           evidenceRating: assessed?.rating || (f.sourceUrl ? 'Weak' : 'Unverified'),
           ratingRationale: assessed?.ratingRationale || null,
-          unsupportedClaims: assessed?.unsupportedClaims || []
+          unsupportedClaims: mergedUnsupportedClaims
         };
       });
 
@@ -329,12 +339,13 @@ export const intelligenceOrchestrator = {
       // Transparent Phase 5 scoring across movements, threats, opportunities, recommendations
       const scoreItem = (item, impactLabel, urgencyLabel, category, text) => {
         const refEvent = findingsById.get(item.supportingEventIds?.[0]);
+        const refAudit = refEvent ? dateAuditById.get(refEvent.eventId) : null;
         const bestAssessed = getBestRatingForEventIds(item.supportingEventIds, assessmentById);
         const breakdown = scoreIntelligenceFinding({
           evidenceRating: bestAssessed?.rating || null,
           evidenceQuality: refEvent?.evidenceQuality || null,
           supportingSourceIds: item.supportingSourceIds || [],
-          referenceDate: item.occurrenceDate || refEvent?.eventDate || refEvent?.publicationDate || null,
+          referenceDate: item.occurrenceDate || refAudit?.effectiveEventDate || refEvent?.publicationDate || null,
           category,
           text,
           strategicFocus: competitor.strategicFocus || [],
@@ -466,6 +477,11 @@ export const intelligenceOrchestrator = {
           waitDurationMs: a.providerDiagnostics?.waitDurationMs ?? a.providerDiagnostics?.actualRetryDelayMs ?? 0,
           httpStatus: a.providerDiagnostics?.httpStatus ?? null,
           errorCategory: a.providerDiagnostics?.errorCategory ?? null,
+          ...(a.executionMode ? { executionMode: a.executionMode } : {}),
+          ...(a.reusedEvidence ? { reusedEvidence: a.reusedEvidence } : {}),
+          ...(typeof a.freshResearchAttempted === 'boolean' ? { freshResearchAttempted: a.freshResearchAttempted } : {}),
+          ...(typeof a.freshResearchSucceeded === 'boolean' ? { freshResearchSucceeded: a.freshResearchSucceeded } : {}),
+          ...(a.agentName === 'ResearchAgent' && a.output?.researchTelemetry ? { researchTelemetry: a.output.researchTelemetry } : {}),
           warnings: a.warnings,
           error: a.error,
           ...(a.providerDiagnostics ? { providerDiagnostics: a.providerDiagnostics } : {})
@@ -478,6 +494,15 @@ export const intelligenceOrchestrator = {
         competitorName: competitor.name,
         analysisObjective,
         analysisScope,
+        forceFreshResearch,
+        researchSummary: {
+          mode: researchResult.executionMode || null,
+          forceFreshResearch,
+          reusedEvidence: researchResult.reusedEvidence || null,
+          freshResearchAttempted: researchResult.freshResearchAttempted ?? false,
+          freshResearchSucceeded: researchResult.freshResearchSucceeded ?? null,
+          telemetry: researchResult.output?.researchTelemetry || null
+        },
         status: overallStatus,
         verifiedObservations,
         evidenceBasedInterpretations,

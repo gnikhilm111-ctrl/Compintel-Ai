@@ -8,6 +8,7 @@
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
 import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
+import { assessFindingDateProvenance } from '../utils/validation.js';
 import { logger } from '../utils/logger.js';
 import {
   buildAgentExecutionResult,
@@ -99,6 +100,17 @@ function deterministicBaselineAssessment(findings) {
       unsupportedClaims.push('No confirmed event date or publication date present in source.');
     }
 
+    const dateAudit = assessFindingDateProvenance({
+      eventDate: f.eventDate,
+      publicationDate: f.publicationDate,
+      title: f.title,
+      description: f.description,
+      evidenceExcerpt: f.evidenceExcerpt
+    });
+    if (dateAudit.hasDateDiscrepancy && dateAudit.discrepancyReason) {
+      unsupportedClaims.push(dateAudit.discrepancyReason);
+    }
+
     return {
       eventId: f.eventId,
       sourceId: f.sourceId,
@@ -112,8 +124,8 @@ function deterministicBaselineAssessment(findings) {
         ? Array.from(conflictingIds).filter((id) => id !== f.eventId)
         : [],
       duplicateOfEventId: duplicateMap.get(f.eventId) || null,
-      provenanceNote: `quality=${f.evidenceQuality}; dateType=${f.dateType}`,
-      eventDate: f.eventDate,
+      provenanceNote: `quality=${f.evidenceQuality}; dateType=${dateAudit.effectiveDateType}`,
+      eventDate: dateAudit.effectiveEventDate,
       publicationDate: f.publicationDate
     };
   });
@@ -226,7 +238,8 @@ STRICT RULES:
         competitorData: { id: competitor.id, name: competitor.name },
         llmFn,
         signal,
-        maxTokens: 1400,
+        maxTokens: 2200,
+        reasoningEffort: 'low',
         rateLimitCoordinator
       })
     });

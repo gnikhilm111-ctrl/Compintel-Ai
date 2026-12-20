@@ -337,3 +337,61 @@ export function sanitizeUntrustedText(text, maxLength = 2000) {
     .slice(0, maxLength)
     .trim();
 }
+
+/**
+ * Inspects eventDate vs publicationDate against explicit historical origin years
+ * mentioned in event text (e.g. "Launched in May 2002" on a 2026 blog article).
+ * Prevents retrospective article publication dates from masquerading as recent events.
+ */
+export function assessFindingDateProvenance({
+  eventDate = null,
+  publicationDate = null,
+  title = '',
+  description = '',
+  evidenceExcerpt = ''
+} = {}) {
+  const normEventDate = isValidIsoDate(String(eventDate || '')) ? String(eventDate).trim().slice(0, 10) : null;
+  const normPubDate = isValidIsoDate(String(publicationDate || '')) ? String(publicationDate).trim().slice(0, 10) : null;
+  const text = `${title || ''} ${description || ''} ${evidenceExcerpt || ''}`;
+
+  const yearMatches = [];
+  const pattern = /\b(?:in|since|from|launched(?:\s+in)?|started(?:\s+in)?|founded(?:\s+in)?|established(?:\s+in)?|introduced(?:\s+in)?|created(?:\s+in)?|began(?:\s+in)?|originated(?:\s+in)?)\s+(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+)?((?:19|20)\d{2})\b/gi;
+  let m;
+  while ((m = pattern.exec(text)) !== null) {
+    const yr = Number(m[1]);
+    if (Number.isFinite(yr) && !yearMatches.includes(yr)) {
+      yearMatches.push(yr);
+    }
+  }
+
+  const eventYear = normEventDate ? Number(normEventDate.slice(0, 4)) : null;
+  const pubYear = normPubDate ? Number(normPubDate.slice(0, 4)) : null;
+  const matchesPubDate = Boolean(normEventDate && normPubDate && normEventDate === normPubDate);
+  const olderTextYears = eventYear
+    ? yearMatches.filter((yr) => yr <= eventYear - 2)
+    : [];
+
+  const hasDateDiscrepancy = Boolean(
+    normEventDate &&
+    olderTextYears.length > 0 &&
+    (matchesPubDate || !normPubDate || pubYear === eventYear)
+  );
+
+  const discrepancyReason = hasDateDiscrepancy
+    ? `Stored eventDate (${normEventDate}) ${matchesPubDate ? 'matches source publicationDate' : 'conflicts with historical text'} while source text cites ${olderTextYears.join(', ')}; treat ${normEventDate} as source/article date, not the original event date.`
+    : null;
+
+  const effectiveDateType = hasDateDiscrepancy
+    ? 'publication_date_discrepancy'
+    : (normEventDate ? 'event_date' : (normPubDate ? 'publication_date' : 'unspecified'));
+
+  return {
+    eventDate: normEventDate,
+    publicationDate: normPubDate,
+    effectiveEventDate: hasDateDiscrepancy ? null : normEventDate,
+    effectiveDateType,
+    hasDateDiscrepancy,
+    referencedHistoricalYears: olderTextYears,
+    discrepancyReason
+  };
+}

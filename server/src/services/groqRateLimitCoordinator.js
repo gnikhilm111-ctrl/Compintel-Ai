@@ -82,7 +82,8 @@ export function createGroqRateLimitCoordinator({
   defaultCooldownMs = 1_500,
   maxCooldownMs = 600_000,
   proactiveLowTokenThreshold = 1_200,
-  maxProactiveCooldownMs = 60_000
+  targetHeadroomTokens = 2_400,
+  maxProactiveCooldownMs = 25_000
 } = {}) {
   const buckets = new Map();
   const dispatchTails = new Map();
@@ -168,10 +169,12 @@ export function createGroqRateLimitCoordinator({
       if (!headers) return snapshot(bucket, now);
 
       const remTokRaw = getHeaderValue(headers, 'x-ratelimit-remaining-tokens');
+      const limitTokRaw = getHeaderValue(headers, 'x-ratelimit-limit-tokens');
       const resetTokRaw = getHeaderValue(headers, 'x-ratelimit-reset-tokens');
       const remReqRaw = getHeaderValue(headers, 'x-ratelimit-remaining-requests');
 
       const remTokens = remTokRaw !== null && String(remTokRaw).trim() !== '' ? Number(remTokRaw) : null;
+      const limitTokens = limitTokRaw !== null && String(limitTokRaw).trim() !== '' ? Number(limitTokRaw) : null;
       const resetTokensMs = parsePositiveMs(resetTokRaw);
       const remRequests = remReqRaw !== null && String(remReqRaw).trim() !== '' ? Number(remReqRaw) : null;
 
@@ -183,7 +186,19 @@ export function createGroqRateLimitCoordinator({
         (Number.isFinite(remTokens) && remTokens < proactiveLowTokenThreshold && resetTokensMs && resetTokensMs > 0) ||
         (Number.isFinite(remRequests) && remRequests <= 0 && resetTokensMs && resetTokensMs > 0)
       ) {
-        const proactiveWait = Math.min(Math.round(resetTokensMs), maxProactiveCooldownMs);
+        let proactiveWait = Math.min(Math.round(resetTokensMs), maxProactiveCooldownMs);
+        // Scale proactive wait proportionally to reach next-call headroom rather than waiting for 100% bucket refill
+        if (
+          Number.isFinite(remTokens) &&
+          Number.isFinite(limitTokens) &&
+          limitTokens > remTokens &&
+          limitTokens > targetHeadroomTokens
+        ) {
+          const tokensNeeded = Math.max(0, targetHeadroomTokens - remTokens);
+          const missingToFull = Math.max(1, limitTokens - remTokens);
+          const scaled = Math.round(resetTokensMs * Math.min(1, tokensNeeded / missingToFull));
+          proactiveWait = Math.min(Math.max(scaled, 250), maxProactiveCooldownMs);
+        }
         bucket.cooldownUntil = Math.max(bucket.cooldownUntil, now + proactiveWait);
         bucket.lastRequestedDelayMs = proactiveWait;
         bucket.lastReason = 'proactive_token_headroom_low';

@@ -269,7 +269,8 @@ STRICT RULES:
         },
         llmFn,
         signal,
-        maxTokens: 1800,
+        maxTokens: 2400,
+        reasoningEffort: 'low',
         rateLimitCoordinator
       })
     });

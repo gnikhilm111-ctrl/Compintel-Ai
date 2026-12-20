@@ -9,6 +9,7 @@
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
 import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
+import { assessFindingDateProvenance } from '../utils/validation.js';
 import { logger } from '../utils/logger.js';
 import { buildAgentExecutionResult, validateMarketIntelligenceOutput } from './schemas.js';
 
@@ -234,17 +235,21 @@ export const marketIntelligenceAgent = {
 
     const normalizeKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
-    const evidenceSummary = findings.slice(0, 12).map((f) => ({
-      eventId: f.eventId,
-      sourceId: f.sourceId,
-      category: f.category,
-      title: f.title,
-      description: String(f.description || '').slice(0, 220),
-      eventDate: f.eventDate,
-      publicationDate: f.publicationDate,
-      evidenceQuality: f.evidenceQuality,
-      evidenceRating: ratingsByEventId.get(f.eventId) || 'Unverified'
-    }));
+    const evidenceSummary = findings.slice(0, 12).map((f) => {
+      const dateAudit = assessFindingDateProvenance(f);
+      return {
+        eventId: f.eventId,
+        sourceId: f.sourceId,
+        category: f.category,
+        title: f.title,
+        description: String(f.description || '').slice(0, 220),
+        eventDate: dateAudit.effectiveEventDate,
+        publicationDate: f.publicationDate,
+        ...(dateAudit.hasDateDiscrepancy ? { historicalNote: `Article published ${f.publicationDate}; text cites ${dateAudit.referencedHistoricalYears.join(', ')}` } : {}),
+        evidenceQuality: f.evidenceQuality,
+        evidenceRating: ratingsByEventId.get(f.eventId) || 'Unverified'
+      };
+    });
 
     // Avoid sending duplicate Hindsight copies of the exact same events already in evidenceSummary
     const seenEventTitles = new Set(evidenceSummary.map((e) => normalizeKey(e.title)).filter(Boolean));
@@ -296,7 +301,8 @@ STRICT RULES:
         },
         llmFn,
         signal,
-        maxTokens: 1800,
+        maxTokens: 2400,
+        reasoningEffort: 'low',
         rateLimitCoordinator
       })
     });

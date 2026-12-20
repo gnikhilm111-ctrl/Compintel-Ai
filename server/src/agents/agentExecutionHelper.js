@@ -503,7 +503,8 @@ export async function invokeStructuredAgentLlm({
   competitorData = null,
   llmFn = null,
   signal = null,
-  maxTokens = 2200,
+  maxTokens = 2400,
+  reasoningEffort = null,
   responseFormat = { type: 'json_object' },
   rateLimitCoordinator = sharedGroqRateLimitCoordinator,
   quotaKey = null
@@ -535,6 +536,7 @@ export async function invokeStructuredAgentLlm({
     enableTools: false,
     maxTokens,
     ...(responseFormat ? { responseFormat } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(signal ? { signal } : {}),
     ...(typeof llmFn !== 'function' && rateLimitCoordinator ? { rateLimitCoordinator } : {}),
     ...(typeof llmFn !== 'function' && quotaKey ? { quotaKey } : {})

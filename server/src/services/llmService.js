@@ -238,6 +238,7 @@ export function classifyGroqError(err) {
   }
   if (status && status >= 400 && status < 500 && status !== 404) {
     const isUnsupportedResponseFormat = /response_format|json_object|json_schema|structured output|json_validate_failed|failed to validate json/i.test(`${code || ''} ${msg}`);
+    const isUnsupportedReasoningEffort = /reasoning_effort/i.test(`${code || ''} ${msg}`);
     return {
       category: isUnsupportedResponseFormat ? 'unsupported_response_format' : 'invalid_request',
       status,
@@ -245,6 +246,7 @@ export function classifyGroqError(err) {
       retryNextModel: false,
       retryAfterMs: null,
       unsupportedResponseFormat: isUnsupportedResponseFormat,
+      unsupportedReasoningEffort: isUnsupportedReasoningEffort,
       safeMessage: `Groq rejected request (HTTP ${status}).`
     };
   }
@@ -358,6 +360,7 @@ export const llmService = {
     maxTokens = 2500,
     preserveStructuredTags = false,
     responseFormat = null,
+    reasoningEffort = null,
     rateLimitCoordinator = sharedGroqRateLimitCoordinator,
     quotaKey = null
   }) => {
@@ -524,25 +527,48 @@ ${sanitizedMemories.length > 0
 
             let usedJsonMode = Boolean(effectiveResponseFormat);
             let jsonModeFallbackUsed = false;
+            const supportsReasoningEffort =
+              typeof reasoningEffort === 'string' &&
+              ['none', 'low', 'medium', 'high'].includes(reasoningEffort) &&
+              /gpt-oss|qwen|deepseek|r1/i.test(targetModel);
+            let usedReasoningEffort = supportsReasoningEffort ? reasoningEffort : null;
             let response;
             let responseHeaders = null;
             try {
-              const requestParams = usedJsonMode
-                ? { ...baseRequestParams, response_format: effectiveResponseFormat }
-                : baseRequestParams;
+              const requestParams = {
+                ...baseRequestParams,
+                ...(usedJsonMode ? { response_format: effectiveResponseFormat } : {}),
+                ...(usedReasoningEffort ? { reasoning_effort: usedReasoningEffort } : {})
+              };
               const wrappedRes = await invokeGroqCompletion(groq, requestParams, sdkRequestOpts);
               response = wrappedRes.data;
               responseHeaders = wrappedRes.headers;
             } catch (reqErr) {
               const reqClass = classifyGroqError(reqErr);
               const retryRemainingMs = deadlineAt - Date.now();
-              if (usedJsonMode && reqClass.unsupportedResponseFormat && !callAbortController.signal.aborted && retryRemainingMs >= 1000) {
-                logger.warn(`Groq model "${targetModel}" rejected response_format; retrying same model once without response_format.`, {
-                  status: reqClass.status
+              if (
+                ((usedJsonMode && reqClass.unsupportedResponseFormat) || (usedReasoningEffort && reqClass.unsupportedReasoningEffort)) &&
+                !callAbortController.signal.aborted &&
+                retryRemainingMs >= 1000
+              ) {
+                logger.warn(`Groq model "${targetModel}" rejected optional request parameter; retrying once without it.`, {
+                  status: reqClass.status,
+                  unsupportedResponseFormat: Boolean(reqClass.unsupportedResponseFormat),
+                  unsupportedReasoningEffort: Boolean(reqClass.unsupportedReasoningEffort)
                 });
-                usedJsonMode = false;
-                jsonModeFallbackUsed = true;
-                const wrappedFallbackRes = await invokeGroqCompletion(groq, baseRequestParams, {
+                if (reqClass.unsupportedResponseFormat) {
+                  usedJsonMode = false;
+                  jsonModeFallbackUsed = true;
+                }
+                if (reqClass.unsupportedReasoningEffort) {
+                  usedReasoningEffort = null;
+                }
+                const fallbackParams = {
+                  ...baseRequestParams,
+                  ...(usedJsonMode ? { response_format: effectiveResponseFormat } : {}),
+                  ...(usedReasoningEffort ? { reasoning_effort: usedReasoningEffort } : {})
+                };
+                const wrappedFallbackRes = await invokeGroqCompletion(groq, fallbackParams, {
                   signal: callAbortController.signal,
                   timeout: Math.max(250, retryRemainingMs),
                   maxRetries: 0

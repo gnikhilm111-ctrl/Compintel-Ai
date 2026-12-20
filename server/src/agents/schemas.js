@@ -8,7 +8,7 @@
 import { isValidHttpUrl, isValidIsoDate, sanitizeUntrustedText } from '../utils/validation.js';
 
 export const ALLOWED_ANALYSIS_SCOPES = ['full', 'evidence_only', 'market_and_strategy', 'quick'];
-export const ALLOWED_AGENT_STATUSES = ['completed', 'partial', 'skipped', 'failed', 'timed_out'];
+export const ALLOWED_AGENT_STATUSES = ['completed', 'reused', 'partial', 'skipped', 'failed', 'timed_out'];
 export const EVIDENCE_RATINGS = ['Strong', 'Moderate', 'Weak', 'Conflicting', 'Unverified'];
 export const EVIDENCE_RUBRIC = {
   Strong: 'Directly supported by accessible full-page primary/verified source material with consistent dates and facts.',
@@ -555,6 +555,10 @@ export function buildAgentExecutionResult({
   durationMs = 0,
   attemptCount = 1,
   fallbackUsed = false,
+  executionMode = null,
+  reusedEvidence = null,
+  freshResearchAttempted = null,
+  freshResearchSucceeded = null,
   supportingEventIds = [],
   supportingSourceIds = [],
   evidenceReferences = [],
@@ -579,6 +583,10 @@ export function buildAgentExecutionResult({
     retryCount: Math.max(0, normalizedAttemptCount - 1),
     retried: normalizedAttemptCount > 1,
     fallbackUsed: Boolean(fallbackUsed),
+    ...(executionMode ? { executionMode: cleanStr(executionMode, 60) } : {}),
+    ...(reusedEvidence ? { reusedEvidence } : {}),
+    ...(typeof freshResearchAttempted === 'boolean' ? { freshResearchAttempted } : {}),
+    ...(typeof freshResearchSucceeded === 'boolean' ? { freshResearchSucceeded } : {}),
     supportingEventIds: Array.from(new Set(supportingEventIds.filter(Boolean))),
     supportingSourceIds: Array.from(new Set(supportingSourceIds.filter(Boolean))),
     evidenceReferences: Array.isArray(evidenceReferences) ? evidenceReferences : [],
