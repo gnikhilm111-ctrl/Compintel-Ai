@@ -1,551 +1,240 @@
 # CompIntel AI
+### AI-Powered Competitive Intelligence Platform
 
-## AI-Powered Competitive Intelligence Platform
+**Transform public information into actionable competitive intelligence using coordinated AI agents and persistent memory.**
 
-CompIntel AI is a web-based competitive intelligence platform that helps users monitor competitors, analyze market activities, track important events, and generate AI-powered strategic insights.
-
-The system combines a React-based dashboard with a Node.js backend, Large Language Model (LLM) services, and long-term memory to provide an interactive competitive analysis experience.
-
----
-
-## Features
-
-### 1. Competitive Intelligence Dashboard
-
-* View an overview of monitored competitors.
-* Track competitor threat levels and market information.
-* View important competitive events and activities.
-* Access competitor profiles from a central dashboard.
-
-### 2. Competitor Profiles
-
-Each competitor has a dedicated profile containing:
-
-* Company information
-* Market category
-* Headquarters
-* Employee information
-* Funding information
-* Technology stack
-* Strategic focus areas
-* Key executives
-* Growth and market metrics
-
-### 3. Competitive Timeline
-
-The timeline displays historical competitor activities in chronological order.
-
-Events can include:
-
-* Pricing changes
-* Product launches
-* New features
-* Hiring activities
-* Partnerships
-* Marketing activities
-* Messaging changes
-* Strategic movements
-
-### 4. AI Analyst
-
-The AI Analyst allows users to ask questions about competitors using a conversational interface.
-
-Users can ask questions such as:
-
-* What are the major recent moves of a competitor?
-* What products has the competitor launched?
-* What strategic patterns can be observed?
-* What competitive risks should be monitored?
-
-The AI uses available competitor information and stored historical events to generate analysis.
-
-### 5. AI Strategy Analysis
-
-The Strategy Agent analyzes competitive information and provides structured strategic insights based on:
-
-* Historical competitor events
-* Competitor information
-* Market movements
-* Technology changes
-* Pricing activities
-* Hiring patterns
-* Partnerships
-
-### 6. Live Competitor Research
-
-The application includes a live research workflow that:
-
-1. Selects a competitor.
-2. Collects public competitor signals.
-3. Processes the collected information using an LLM.
-4. Extracts structured competitor events.
-5. Validates the extracted information.
-6. Checks for duplicate events.
-7. Stores useful new events in long-term memory.
-
-### 7. Long-Term Memory
-
-CompIntel AI uses Hindsight memory to store and retrieve relevant competitor events.
-
-This allows the AI Analyst to use historical information when answering new questions instead of relying only on the current request.
-
-### 8. Event Management
-
-Competitor events contain information such as:
-
-* Event title
-* Date
-* Category
-* Description
-* Source
-* Severity
-* Impact score
-* Tags
+[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen?style=for-the-badge)](https://compintel-ai-ymv4.onrender.com)
+[![GitHub](https://img.shields.io/badge/GitHub-Repository-black?style=for-the-badge&logo=github)](https://github.com/gnikhilm111-ctrl/Compintel-Ai)
 
 ---
+
+## Overview
+
+CompIntel AI is an AI-powered competitive intelligence platform designed to help businesses monitor competitors, discover market movements, analyze strategic developments, and generate evidence-backed recommendations.
+
+Traditional competitive research often involves manually collecting information from multiple sources, reviewing market developments, and identifying meaningful patterns.
+
+CompIntel AI simplifies this process through a coordinated multi-agent architecture. Each AI agent performs a specialized task, while PostgreSQL stores structured intelligence and Hindsight provides persistent memory for historical context.
+
+The result is a structured intelligence workflow that turns scattered public information into organized business insights.
+
+## Key Features
+
+- **Automated Competitor Research:** Discover publicly available information about tracked competitors using web research.
+- **Multi-Agent Intelligence:** Four specialized AI agents collaborate to analyze competitor activity.
+- **Evidence-Based Analysis:** Findings include source references and evidence-quality indicators.
+- **Market Trend Detection:** Identify emerging opportunities, competitive strengths, and vulnerabilities.
+- **Strategic Recommendations:** Generate actionable recommendations grounded in available evidence.
+- **Persistent Intelligence Memory:** Use Hindsight to retain and retrieve historical competitor context.
+- **PostgreSQL Persistence:** Store competitor information, research events, and intelligence reports.
+- **Research Reuse:** Reuse recent persisted research to avoid unnecessary repeated searches.
+- **Execution Telemetry:** Monitor agent status, execution time, retries, and research outcomes.
+- **Intelligence Dashboard:** Access competitor information, alerts, historical reports, and analysis results.
+
+## Multi-Agent Architecture
+
+CompIntel AI uses four specialized agents coordinated through an intelligence orchestration layer.
+
+### 1. ResearchAgent
+- Discovers publicly available competitor information.
+- Uses the configured search provider to find relevant sources.
+- Extracts potential competitor events.
+- Reuses recent persisted research when appropriate.
+- Tracks research outcomes, including partial and failed results.
+
+### 2. EvidenceAnalystAgent
+- Reviews extracted competitor events.
+- Evaluates evidence quality and source reliability.
+- Identifies weak, strong, and unverified observations.
+- Highlights missing information and unsupported assumptions.
+
+### 3. MarketIntelligenceAgent
+- Identifies competitor movements and market trends.
+- Analyzes competitive strengths and vulnerabilities.
+- Identifies potential opportunities and threats.
+- Connects interpretations to supporting evidence.
+
+### 4. StrategyAgent
+- Converts intelligence findings into strategic recommendations.
+- Assigns recommendation priorities.
+- Links recommendations to supporting evidence.
+- Avoids presenting unsupported recommendations as verified conclusions.
+
+### Workflow
+
+```mermaid
+flowchart TD
+    A[Competitor Selection] --> B[ResearchAgent]
+    B --> C[Public Web Research]
+    C --> D[Evidence Extraction]
+    D --> E[PostgreSQL Storage]
+    E --> F[EvidenceAnalystAgent]
+    F --> G[MarketIntelligenceAgent]
+    G --> H[StrategyAgent]
+    I[Hindsight Memory] <--> F
+    I <--> G
+    I <--> H
+    H --> J[Final Intelligence Report]
+    J --> K[Dashboard and Historical Reports]
+```
+
+## Hindsight Memory Integration
+
+A key part of CompIntel AI is its integration with Hindsight.
+
+Instead of treating every analysis as an isolated task, the platform can retrieve relevant historical competitor intelligence and use it as additional context.
+
+This enables:
+
+- Persistent competitor-specific memory.
+- Historical context retrieval.
+- Better continuity between intelligence runs.
+- Reduced dependence on repeatedly rediscovering the same information.
+- Separation of competitor-specific memory.
+
+Hindsight works alongside PostgreSQL, which stores the application's structured research and intelligence data.
 
 ## Technology Stack
 
-### Frontend
+| Layer | Technologies |
+|---|---|
+| Frontend | React, Vite |
+| Backend | Node.js, Express |
+| Database | PostgreSQL |
+| ORM | Prisma |
+| AI / LLM | Groq API — `openai/gpt-oss-120b` |
+| Web Research | Tavily |
+| Long-Term Memory | Hindsight |
+| Deployment | Render |
+| Version Control | Git, GitHub |
 
-* React.js
-* Vite
-* React Router
-* Tailwind CSS
-* Lucide React
+## Application Screens
 
-### Backend
+The platform includes:
 
-* Node.js
-* Express.js
-* REST APIs
-* CORS
-* dotenv
+1. Competitor intelligence dashboard.
+2. Competitor research and selection.
+3. Multi-agent analysis interface.
+4. Agent execution telemetry.
+5. Evidence and observation reports.
+6. Market trends, opportunities, and threats.
+7. Strategic recommendations.
+8. Previous intelligence reports.
 
-### Artificial Intelligence
-
-* Groq LLM
-* AI Analyst
-* Intelligence Agent
-* Strategy Agent
-* Competitive Intelligence Agent
-
-### Memory
-
-* Hindsight Memory
-
-### Development Tools
-
-* npm
-* Git
-* GitHub
-
----
-
-## Project Structure
-
-```text
-CompIntel AI/
-│
-├── client/
-│   ├── public/
-│   │   └── favicon.svg
-│   │
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── CompetitorCard.jsx
-│   │   │   ├── EventCard.jsx
-│   │   │   ├── Navbar.jsx
-│   │   │   └── NewEventModal.jsx
-│   │   │
-│   │   ├── pages/
-│   │   │   ├── AIAnalyst.jsx
-│   │   │   ├── CompetitorProfile.jsx
-│   │   │   ├── Dashboard.jsx
-│   │   │   └── Timeline.jsx
-│   │   │
-│   │   ├── services/
-│   │   │   └── api.js
-│   │   │
-│   │   ├── App.jsx
-│   │   ├── index.css
-│   │   └── main.jsx
-│   │
-│   ├── package.json
-│   ├── tailwind.config.js
-│   ├── postcss.config.js
-│   └── vite.config.js
-│
-├── server/
-│   ├── src/
-│   │   ├── agents/
-│   │   │   ├── competitiveIntelligenceAgent.ts
-│   │   │   ├── intelligenceAgent.js
-│   │   │   └── strategyAgent.js
-│   │   │
-│   │   ├── data/
-│   │   │   └── competitorsData.js
-│   │   │
-│   │   ├── routes/
-│   │   │   ├── analysis.js
-│   │   │   ├── chat.js
-│   │   │   ├── competitors.js
-│   │   │   └── events.js
-│   │   │
-│   │   ├── services/
-│   │   │   ├── competitorService.js
-│   │   │   ├── eventService.js
-│   │   │   ├── hindsightMemoryService.js
-│   │   │   ├── liveResearchService.js
-│   │   │   └── llmService.js
-│   │   │
-│   │   ├── tools/
-│   │   │   └── agentTools.ts
-│   │   │
-│   │   ├── utils/
-│   │   │   └── logger.js
-│   │   │
-│   │   └── server.js
-│   │
-│   ├── .env.example
-│   └── package.json
-│
-├── package.json
-└── package-lock.json
-```
-
----
-
-## How the System Works
-
-```text
-User
-  │
-  ▼
-React Frontend
-  │
-  ▼
-Node.js / Express Backend
-  │
-  ├── Competitor Data
-  │
-  ├── Event Data
-  │
-  ├── AI Analyst
-  │
-  ├── Strategy Agent
-  │
-  ├── Competitive Intelligence Agent
-  │
-  ├── Groq LLM
-  │
-  └── Hindsight Memory
-  │
-  ▼
-AI-Powered Competitive Insights
-```
-
----
-
-## AI Analyst Workflow
-
-```text
-User Question
-     │
-     ▼
-AI Analyst
-     │
-     ▼
-Search Relevant Memory
-     │
-     ▼
-Retrieve Competitor Events
-     │
-     ▼
-Send Context to LLM
-     │
-     ▼
-Generate Analysis
-     │
-     ▼
-Display Result to User
-```
-
----
+**Live Application:** https://compintel-ai-ymv4.onrender.com
 
 ## Getting Started
 
 ### Prerequisites
 
-Make sure the following are installed:
+Make sure you have the following installed:
 
-* Node.js
-* npm
-* Git
+- Node.js
+- npm
+- PostgreSQL
+- Git
 
-You can verify the installations using:
+You will also need API credentials for the external services you configure, such as Groq, Tavily, and Hindsight.
+
+### 1. Clone the repository
 
 ```bash
-node -v
-npm -v
-git --version
+git clone https://github.com/gnikhilm111-ctrl/Compintel-Ai.git
+cd Compintel-Ai
 ```
 
----
-
-## Installation
-
-### 1. Clone the Repository
+### 2. Install dependencies
 
 ```bash
-git clone <YOUR-GITHUB-REPOSITORY-URL>
-```
-
-Move into the project directory:
-
-```bash
-cd ms-project
-```
-
----
-
-### 2. Install Frontend Dependencies
-
-```bash
-cd client
 npm install
 ```
 
----
+### 3. Configure environment variables
 
-### 3. Install Backend Dependencies
+Create the required environment files using the example files provided in the repository.
 
-Open another terminal and run:
+Configure the required database connection, AI provider credentials, research provider credentials, Hindsight settings, and application configuration.
 
-```bash
-cd server
-npm install
-```
+**Important:** Never commit `.env` files or expose API credentials publicly.
 
----
+### 4. Configure the database
 
-## Environment Variables
+Ensure PostgreSQL is running and configure the database connection.
 
-Create a `.env` file inside the `server` folder (see `server/.env.example`).
+Run the Prisma commands specified by the project's package scripts and deployment documentation to generate the client and apply the required migrations.
 
-Example:
-
-```env
-NODE_ENV=development
-PORT=5000
-DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/compintel_ai?schema=public
-ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
-GROQ_API_KEY=
-HINDSIGHT_API_KEY=
-HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io
-HINDSIGHT_BANK_ID=compintel-memory
-ADMIN_API_KEY=
-ENABLE_DEBUG_ENDPOINTS=false
-RESEARCH_PROVIDER=
-TAVILY_API_KEY=
-BRAVE_SEARCH_API_KEY=
-RESEARCH_MAX_QUERIES=4
-RESEARCH_MAX_RESULTS_PER_QUERY=5
-RESEARCH_MAX_PAGES_FETCH=6
-RESEARCH_TIMEOUT_MS=8000
-ROBOTS_CACHE_TTL_MS=900000
-ROBOTS_TIMEOUT_MS=5000
-```
-
-### Security & Authentication Notes
-
-- **Never** upload `.env` or actual API keys to GitHub, and **never** expose `ADMIN_API_KEY` or `DATABASE_URL` in `client/` or `VITE_*` variables.
-- Generate a strong `ADMIN_API_KEY` on the server (e.g. `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`).
-- Write operations (`POST/PUT/PATCH/DELETE /api/competitors`, `POST /api/events`, `POST /api/competitors/:id/research`) fail closed unless `ADMIN_API_KEY` is configured and the caller presents either:
-  - A server-managed `HttpOnly` cookie session (`POST /api/auth/session`) paired with an `x-csrf-token` header, or
-  - An explicit `x-api-key` / `Authorization: Bearer <token>` header.
-- Without `DATABASE_URL`, structured persistence endpoints fail cleanly with HTTP `503 DatabaseUnavailableError` rather than fabricating in-memory records.
-- Without `GROQ_API_KEY` or `HINDSIGHT_API_KEY`, the platform runs with PostgreSQL as the canonical structured store while AI extraction / semantic memory remain honestly optional.
-
-### Database Setup (PostgreSQL + Prisma)
-
-#### Windows PowerShell Setup (Development + Isolated Test Database)
-
-1. Create isolated development and test databases in local PostgreSQL (you will be prompted for your `postgres` password; URL-encode special characters like `@`, `#`, `%` if present in the password):
-
-```powershell
-& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE compintel_ai;"
-& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE compintel_ai_test;"
-```
-
-2. Copy `server\.env.example` to `server\.env` and set `DATABASE_URL` and `TEST_DATABASE_URL` (never place these in `client/` or commit `.env` to Git):
-
-```powershell
-Copy-Item server\.env.example server\.env
-# Then set inside server/.env:
-# DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai?schema=public
-# TEST_DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai_test?schema=public
-```
-
-3. Generate Prisma client and apply migrations to the development database:
-
-```powershell
-npm run db:generate --workspace=server
-npm run db:deploy --workspace=server
-# Optional (dev only): seed 3 clearly labeled Demo competitor profiles (no fake events)
-npm run db:seed --workspace=server
-```
-
-4. Apply migrations to the isolated test database and run real PostgreSQL integration tests:
-
-```powershell
-$env:DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai_test?schema=public"
-npx --workspace=server prisma migrate deploy --schema=prisma/schema.prisma
-$env:TEST_DATABASE_URL=$env:DATABASE_URL
-$env:DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@127.0.0.1:5432/compintel_ai?schema=public"
-npm run test:pg --workspace=server
-```
-
----
-
-## Running the Application
-
-### Start the Backend
-
-Inside the `server` folder:
-
-```bash
-npm start
-```
-
-The backend will run on the configured port.
-
-### Start the Frontend
-
-Inside the `client` folder:
+### 5. Start the application
 
 ```bash
 npm run dev
 ```
 
-Vite will provide a local development URL, normally similar to:
+For a production build:
 
-```text
-http://localhost:5173
+```bash
+npm run build
 ```
 
-Open this URL in your browser.
+For production startup:
 
----
-
-## API Modules
-
-The backend provides REST API routes for different parts of the application.
-
-### Competitors
-
-```text
-/api/competitors
+```bash
+npm start
 ```
 
-Used to retrieve competitor information.
+Refer to the repository's configuration and deployment documentation for environment-specific setup.
 
-### Events
+## Example Intelligence Output
 
-```text
-/api/events
-```
+For a tracked competitor such as Amul, CompIntel AI can organize available findings into:
 
-Used to retrieve and manage competitor events.
+- Product and partnership developments.
+- Leadership changes.
+- Geographic expansion.
+- Market trends.
+- Competitive strengths and vulnerabilities.
+- Potential opportunities and threats.
+- Evidence-linked strategic recommendations.
 
-### AI Chat
+The system also identifies limitations, such as snippet-only sources, missing event dates, and insufficient pricing or performance data.
 
-```text
-/api/chat
-```
+## Evidence and Limitations
 
-Used by the AI Analyst for conversational competitive intelligence.
+CompIntel AI is designed to distinguish between evidence-backed observations and uncertain interpretations.
 
-### Analysis
+However:
 
-```text
-/api/analysis
-```
+- Public websites may block automated access.
+- Some search results provide only snippets rather than full-page evidence.
+- Historical event dates may be unavailable or ambiguous.
+- AI-generated recommendations depend on the quality and completeness of the available evidence.
+- Fresh research may produce partial results when sources are inaccessible or external providers impose rate limits.
+- The platform does not guarantee complete market coverage or independently verify every public claim.
 
-Used for competitive and strategic analysis.
+Always review the supporting sources before making important business decisions.
 
----
+## Future Scope
 
-## Sample Competitors
+Potential future improvements include:
 
-The project currently contains a synthetic dataset with three competitors:
+- Asynchronous research jobs and progress tracking.
+- Expanded competitor discovery and comparison.
+- More comprehensive source coverage.
+- Competitor pricing and product tracking.
+- Historical trend visualization.
+- Custom intelligence alerts.
+- Exportable PDF intelligence reports.
+- Advanced business intelligence integrations.
 
-### NovaStack
+## Project Information
 
-Enterprise data infrastructure platform focused on high-throughput systems, security, and enterprise deployments.
+**Project:** CompIntel AI  
+**Category:** Artificial Intelligence / Multi-Agent Systems / Competitive Intelligence  
+**Developer:** Gonemoni Nikhil
 
-### CloudForge
+**GitHub:** https://github.com/gnikhilm111-ctrl/Compintel-Ai
 
-Developer-focused cloud orchestration platform with an emphasis on open-source technologies and developer adoption.
-
-### DataPilot
-
-AI analytics platform focused on telemetry, LLM monitoring, and autonomous AI agent technologies.
-
-> The competitor information included in the project is a synthetic dataset intended for demonstration and development purposes.
-
----
-
-## AI Agents
-
-### Intelligence Agent
-
-The Intelligence Agent processes user questions and retrieves relevant information from long-term memory before generating an AI response.
-
-### Strategy Agent
-
-The Strategy Agent performs higher-level competitive analysis using competitor information, historical events, and stored memory.
-
-### Competitive Intelligence Agent
-
-The Competitive Intelligence Agent combines competitor research, event information, memory, and AI analysis to produce competitive intelligence.
+**Live Demo:** https://compintel-ai-ymv4.onrender.com
 
 ---
 
-## Future Enhancements
-
-Possible future improvements include:
-
-* Integration with additional real-time news sources
-* Automated competitor monitoring
-* More external data sources
-* Advanced market trend visualization
-* Email and notification alerts
-* More AI-powered reports
-* Export reports as PDF
-* User authentication and role management
-* Additional competitor categories
-* Improved source verification
-* Advanced analytics dashboards
-
----
-
-## Project Objective
-
-The main objective of CompIntel AI is to demonstrate how Artificial Intelligence, historical data, and automated competitor research can be combined into a single platform for competitive intelligence.
-
-The project provides users with an interactive way to monitor competitor activities, explore historical events, and obtain AI-assisted analysis.
-
----
-
-## Author
-
-**Nikhil**
-
-B.Tech Computer Science and Engineering
-
----
-
-## License
-
-This project is developed for educational and project demonstration purposes.
+*CompIntel AI — From Public Information to Competitive Intelligence.*
