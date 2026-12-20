@@ -18,6 +18,7 @@ import {
 } from '../tools/agentTools.ts';
 import { logger } from '../utils/logger.js';
 import { sanitizeUntrustedText } from '../utils/validation.js';
+import { sharedGroqRateLimitCoordinator } from './groqRateLimitCoordinator.js';
 
 let cachedGroq = null;
 let cachedGroqKey = '';
@@ -49,6 +50,30 @@ function getGroqTimeoutMs() {
   const n = Number.parseInt(String(process.env.GROQ_TIMEOUT_MS || ''), 10);
   if (!Number.isFinite(n)) return 25_000;
   return Math.min(Math.max(n, 3_000), 60_000);
+}
+
+function getConfiguredGroqPacingMs() {
+  if (process.env.GROQ_MIN_PACING_MS !== undefined && process.env.GROQ_MIN_PACING_MS !== '') {
+    const n = Number.parseInt(String(process.env.GROQ_MIN_PACING_MS), 10);
+    if (Number.isFinite(n) && n >= 0) return Math.min(n, 5_000);
+  }
+  return process.env.NODE_ENV === 'test' ? 0 : 350;
+}
+
+async function invokeGroqCompletion(groq, requestParams, sdkRequestOpts) {
+  const callPromise = groq.chat.completions.create(requestParams, sdkRequestOpts);
+  if (callPromise && typeof callPromise.withResponse === 'function') {
+    const wrapped = await callPromise.withResponse();
+    return {
+      data: wrapped.data,
+      headers: wrapped.response?.headers || null
+    };
+  }
+  const data = await callPromise;
+  return {
+    data,
+    headers: data?._headers || null
+  };
 }
 
 export function isGroqConfigured() {
@@ -332,7 +357,9 @@ export const llmService = {
     maxUserMessageLength = 2000,
     maxTokens = 2500,
     preserveStructuredTags = false,
-    responseFormat = null
+    responseFormat = null,
+    rateLimitCoordinator = sharedGroqRateLimitCoordinator,
+    quotaKey = null
   }) => {
     if (signal?.aborted) {
       const abortErr = new Error('LLM completion aborted before execution.');
@@ -394,14 +421,14 @@ ${safeQuestion}
 [TARGET COMPETITOR INFORMATION]:
 <untrusted_competitor_data>
 ${sanitizedCompetitorData
-  ? JSON.stringify(sanitizedCompetitorData, null, 2)
+  ? JSON.stringify(sanitizedCompetitorData)
   : 'No specific competitor filter; analyzing across tracked market entities.'}
 </untrusted_competitor_data>
 
 [RELEVANT HINDSIGHT CLOUD MEMORIES EVIDENCE]:
 <untrusted_memory_evidence>
 ${sanitizedMemories.length > 0
-  ? JSON.stringify(sanitizedMemories, null, 2)
+  ? JSON.stringify(sanitizedMemories)
   : 'No specific historical memory nodes retrieved for this prompt.'}
 </untrusted_memory_evidence>
 `;
@@ -426,6 +453,7 @@ ${sanitizedMemories.length > 0
         let lastRequestDurationMs = 0;
         let lastFinishReason = null;
         let lastUsage = null;
+        let cooldownWaitedMs = 0;
 
         for (let idx = 0; idx < candidateModels.length; idx += 1) {
           const targetModel = candidateModels[idx];
@@ -434,8 +462,44 @@ ${sanitizedMemories.length > 0
             break;
           }
 
+          const effectiveQuotaKey = quotaKey || rateLimitCoordinator?.resolveQuotaKey(targetModel) || 'groq:shared';
+          if (rateLimitCoordinator) {
+            const maxWaitMs = Math.max(0, deadlineAt - Date.now() - 1000);
+            const gate = await rateLimitCoordinator.waitIfInCooldown({
+              key: effectiveQuotaKey,
+              signal: callAbortController.signal,
+              maxWaitMs,
+              minDispatchGapMs: getConfiguredGroqPacingMs()
+            });
+            cooldownWaitedMs += gate.waitedMs || 0;
+            if (!gate.allowed) {
+              lastModelTried = targetModel;
+              lastClassification = {
+                category: 'rate_limit',
+                status: 429,
+                retryable: true,
+                retryNextModel: false,
+                retryAfterMs: gate.requiredWaitMs,
+                cooldownSkipped: true,
+                retryStoppedReason: gate.reason,
+                safeMessage: `Groq API rate limit cooldown active (retryAfterMs=${gate.requiredWaitMs}).`
+              };
+              lastError = Object.assign(new Error(lastClassification.safeMessage), {
+                status: 429,
+                retryAfterMs: gate.requiredWaitMs
+              });
+              logger.warn(`Groq request skipped before dispatch on "${targetModel}": shared cooldown exceeds remaining budget.`, {
+                requiredWaitMs: gate.requiredWaitMs,
+                maxWaitMs,
+                reason: gate.reason
+              });
+              break;
+            }
+          }
+
           lastModelTried = targetModel;
           const reqStartedAt = Date.now();
+          const postWaitRemainingMs = Math.max(250, deadlineAt - Date.now());
 
           try {
             logger.info(`Sending request to Groq API via official groq-sdk (model: "${targetModel}", tools: ${toolsOptedIn}, jsonMode: ${Boolean(effectiveResponseFormat)})...`);
@@ -454,18 +518,21 @@ ${sanitizedMemories.length > 0
 
             const sdkRequestOpts = {
               signal: callAbortController.signal,
-              timeout: Math.max(250, remainingMs),
+              timeout: postWaitRemainingMs,
               maxRetries: 0
             };
 
             let usedJsonMode = Boolean(effectiveResponseFormat);
             let jsonModeFallbackUsed = false;
             let response;
+            let responseHeaders = null;
             try {
               const requestParams = usedJsonMode
                 ? { ...baseRequestParams, response_format: effectiveResponseFormat }
                 : baseRequestParams;
-              response = await groq.chat.completions.create(requestParams, sdkRequestOpts);
+              const wrappedRes = await invokeGroqCompletion(groq, requestParams, sdkRequestOpts);
+              response = wrappedRes.data;
+              responseHeaders = wrappedRes.headers;
             } catch (reqErr) {
               const reqClass = classifyGroqError(reqErr);
               const retryRemainingMs = deadlineAt - Date.now();
@@ -475,14 +542,23 @@ ${sanitizedMemories.length > 0
                 });
                 usedJsonMode = false;
                 jsonModeFallbackUsed = true;
-                response = await groq.chat.completions.create(baseRequestParams, {
+                const wrappedFallbackRes = await invokeGroqCompletion(groq, baseRequestParams, {
                   signal: callAbortController.signal,
                   timeout: Math.max(250, retryRemainingMs),
                   maxRetries: 0
                 });
+                response = wrappedFallbackRes.data;
+                responseHeaders = wrappedFallbackRes.headers;
               } else {
                 throw reqErr;
               }
+            }
+
+            if (responseHeaders && rateLimitCoordinator) {
+              rateLimitCoordinator.recordResponseHeaders({
+                key: effectiveQuotaKey,
+                headers: responseHeaders
+              });
             }
 
             const firstChoice = response.choices?.[0];
@@ -586,6 +662,7 @@ ${sanitizedMemories.length > 0
               model: response.model || targetModel,
               httpStatus: 200,
               requestDurationMs: lastRequestDurationMs,
+              waitDurationMs: cooldownWaitedMs,
               finishReason,
               jsonModeRequested: Boolean(effectiveResponseFormat),
               jsonModeUsed: usedJsonMode,
@@ -596,6 +673,15 @@ ${sanitizedMemories.length > 0
             lastRequestDurationMs = Date.now() - reqStartedAt;
             lastError = modelErr;
             lastClassification = classifyGroqError(modelErr);
+            if (lastClassification.category === 'rate_limit' && rateLimitCoordinator) {
+              rateLimitCoordinator.recordRateLimitHit({
+                key: effectiveQuotaKey,
+                retryAfterMs: lastClassification.retryAfterMs,
+                httpStatus: lastClassification.status || 429,
+                errorCategory: 'rate_limit',
+                reason: 'provider_429_rate_limit'
+              });
+            }
             if (!lastClassification.retryNextModel) {
               logger.warn(`Groq model "${targetModel}" failed with non-retryable ${lastClassification.category}; skipping fallback model.`, {
                 status: lastClassification.status,
@@ -638,6 +724,9 @@ ${sanitizedMemories.length > 0
             errorCategory: lastClassification?.category || 'upstream_error',
             retryable: Boolean(lastClassification?.retryable),
             retryAfterMs: lastClassification?.retryAfterMs ?? null,
+            waitDurationMs: cooldownWaitedMs,
+            cooldownSkipped: Boolean(lastClassification?.cooldownSkipped),
+            retryStoppedReason: lastClassification?.retryStoppedReason || null,
             requestDurationMs: lastRequestDurationMs,
             finishReason: lastFinishReason,
             tokenUsage: lastUsage,

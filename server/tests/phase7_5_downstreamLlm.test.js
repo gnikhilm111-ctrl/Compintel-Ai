@@ -19,6 +19,7 @@ import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { llmService, getGroqClient, classifyGroqError, parseRetryAfterMs } from '../src/services/llmService.js';
+import { resetSharedGroqRateLimitCoordinator } from '../src/services/groqRateLimitCoordinator.js';
 import {
   executeAgentTaskWithRetry,
   invokeStructuredAgentLlm
@@ -70,6 +71,7 @@ describe('Phase 7.5 Downstream Agent LLM Reliability & Diagnostics Tests', () =>
   });
 
   beforeEach(() => {
+    resetSharedGroqRateLimitCoordinator();
     process.env.NODE_ENV = 'test';
     delete process.env.GROQ_API_KEY;
     delete process.env.GROQ_MODEL;

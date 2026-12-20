@@ -628,7 +628,8 @@ export const liveResearchService = {
     llmFn = null,
     signalFetcher = null,
     signal = null,
-    totalTimeoutMs = null
+    totalTimeoutMs = null,
+    rateLimitCoordinator = null
   }) => {
     const runStartedAt = Date.now();
     const checkAborted = () => {
@@ -1299,7 +1300,8 @@ STRICT RULES:
         maxUserMessageLength: 28_000,
         maxTokens: 6000,
         preserveStructuredTags: true,
-        responseFormat: { type: 'json_object' }
+        responseFormat: { type: 'json_object' },
+        ...(!llmFn && rateLimitCoordinator ? { rateLimitCoordinator } : {})
       });
     } catch (err) {
       stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;

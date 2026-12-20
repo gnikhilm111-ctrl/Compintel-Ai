@@ -11,6 +11,7 @@ import { competitorRepository } from '../repositories/competitorRepository.js';
 import { eventRepository } from '../repositories/eventRepository.js';
 import { strategicRepository } from '../repositories/strategicRepository.js';
 import { invokeStructuredAgentLlm } from '../agents/agentExecutionHelper.js';
+import { sharedGroqRateLimitCoordinator } from './groqRateLimitCoordinator.js';
 
 export const GAP_DIMENSIONS = [
   { key: 'product_capabilities', label: 'Product Capabilities', categories: ['Product', 'Feature'] },
@@ -61,7 +62,8 @@ export const strategicGapAnalysisService = {
     subjectCompetitorId,
     comparedCompetitorIds = [],
     analysisRunId = null,
-    llmFn = null
+    llmFn = null,
+    rateLimitCoordinator = sharedGroqRateLimitCoordinator
   }) {
     const subject = await competitorRepository.findByIdOrSlug(subjectCompetitorId);
     if (!subject) {
@@ -198,7 +200,9 @@ RULES:
       userMessage: `Analyze strategic gaps for ${subject.name} vs ${targets.map((t) => t.name).join(', ')}.`,
       memoryContext: dimensions,
       competitorData: { subjectId: subject.id, subjectName: subject.name, peerIds: targets.map((t) => t.id) },
-      llmFn
+      llmFn,
+      maxTokens: 1200,
+      rateLimitCoordinator
     }).catch(() => ({ mode: 'failed', parsed: null }));
 
     if (llmExec?.mode === 'llm' && llmExec.parsed) {

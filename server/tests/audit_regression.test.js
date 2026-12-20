@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { runCompetitiveAnalysis } from '../src/agents/competitiveIntelligenceAgent.ts';
 import { liveResearchService } from '../src/services/liveResearchService.js';
 import { getGroqClient } from '../src/services/llmService.js';
+import { resetSharedGroqRateLimitCoordinator } from '../src/services/groqRateLimitCoordinator.js';
 import { clearLocalMemoryStore, hindsightMemoryService } from '../src/services/hindsightMemoryService.js';
 import { installMockPrisma, uninstallMockPrisma } from './helpers/mockPrisma.js';
 
@@ -32,6 +33,7 @@ describe('Production Readiness Audit Regression Tests', () => {
   });
 
   beforeEach(() => {
+    resetSharedGroqRateLimitCoordinator();
     process.env.NODE_ENV = 'test';
     delete process.env.GROQ_API_KEY;
     delete process.env.GROQ_MODEL;

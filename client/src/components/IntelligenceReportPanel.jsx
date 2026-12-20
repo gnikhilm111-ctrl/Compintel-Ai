@@ -162,22 +162,60 @@ export default function IntelligenceReportPanel({
             )}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-            {Object.entries(effectiveStatuses).map(([agentName, info]) => (
-              <div key={agentName} className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-200 truncate">{agentName}</span>
-                  <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getAgentStatusClass(info.status)}`}>
-                    {info.status}
-                  </span>
+            {Object.entries(effectiveStatuses).map(([agentName, info]) => {
+              const retryCount = info.retryCount ?? Math.max(0, (info.attemptCount ?? 1) - 1);
+              const isRetried = Boolean(info.retried || retryCount > 0 || info.providerDiagnostics?.recoveredAfterRetry);
+              const isFallback = Boolean(info.fallbackUsed);
+              const waitMs = info.waitDurationMs ?? info.providerDiagnostics?.waitDurationMs ?? info.providerDiagnostics?.actualRetryDelayMs ?? 0;
+              const httpStatus = info.httpStatus ?? info.providerDiagnostics?.httpStatus ?? null;
+              const errorCategory = info.errorCategory ?? info.providerDiagnostics?.errorCategory ?? null;
+              const lastErrStatus = info.providerDiagnostics?.lastErrorHttpStatus ?? null;
+              const requestedDelayMs = info.providerDiagnostics?.requestedRetryDelayMs ?? info.providerDiagnostics?.retryAfterMs ?? null;
+
+              return (
+                <div key={agentName} className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="font-semibold text-slate-200 truncate">{agentName}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className={`px-2 py-0.5 rounded border text-[10px] font-mono ${getAgentStatusClass(info.status)}`}>
+                        {info.status}
+                      </span>
+                      {isRetried && (
+                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono bg-sky-500/15 text-sky-300 border-sky-500/30">
+                          retried{retryCount > 0 ? ` ×${retryCount}` : ''}
+                        </span>
+                      )}
+                      {isFallback && (
+                        <span className="px-1.5 py-0.5 rounded border text-[10px] font-mono bg-amber-500/15 text-amber-300 border-amber-500/30">
+                          fallback
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {info.durationMs ?? 0}ms • attempts: {info.attemptCount ?? 1}
+                    {waitMs > 0 ? ` • waited: ${waitMs}ms` : ''}
+                  </div>
+                  {info.status === 'completed' && isRetried && lastErrStatus && (
+                    <div className="text-[11px] text-sky-300/90">
+                      Recovered after HTTP {lastErrStatus}{info.providerDiagnostics?.lastErrorCategory ? ` (${info.providerDiagnostics.lastErrorCategory})` : ''}
+                    </div>
+                  )}
+                  {(info.status === 'failed' || info.status === 'timed_out') && (httpStatus || errorCategory || requestedDelayMs) && (
+                    <div className="text-[11px] text-amber-300/90 font-mono">
+                      {[
+                        httpStatus ? `HTTP ${httpStatus}` : null,
+                        errorCategory || null,
+                        requestedDelayMs ? `retryAfter=${requestedDelayMs}ms` : null
+                      ].filter(Boolean).join(' • ')}
+                    </div>
+                  )}
+                  {info.error && (
+                    <div className="text-[11px] text-rose-400 line-clamp-2">{info.error}</div>
+                  )}
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  {info.durationMs ?? 0}ms • attempts: {info.attemptCount ?? 1}
-                </div>
-                {info.error && (
-                  <div className="text-[11px] text-rose-400 line-clamp-2">{info.error}</div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -341,10 +379,47 @@ export default function IntelligenceReportPanel({
               <h4 className="text-sm font-bold text-white">5. Actionable Strategic Recommendations</h4>
             </div>
             {report.strategicRecommendations?.length === 0 ? (
-              <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 text-xs text-slate-400 flex items-center space-x-2">
-                <Compass className="w-4 h-4 text-slate-500 shrink-0" />
-                <span>No LLM-synthesized recommendations available (ensure GROQ_API_KEY and persisted evidence are present).</span>
-              </div>
+              report.strategyFallbackSummary ? (
+                <div className="p-4 rounded-xl bg-amber-500/5 border border-amber-500/35 text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center space-x-2 text-amber-300 font-semibold">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{report.strategyFallbackSummary.label || 'Fallback Evidence Summary (Not LLM-Generated Strategy)'}</span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/15 text-amber-300 font-mono text-[10px]">
+                      FALLBACK • NON-LLM
+                    </span>
+                  </div>
+                  <p className="text-slate-300">{report.strategyFallbackSummary.reason}</p>
+                  {report.strategyFallbackSummary.evidenceCoverage && (
+                    <div className="text-[11px] font-mono text-slate-400">
+                      Preserved Evidence: {report.strategyFallbackSummary.evidenceCoverage.totalEvents} event(s) (Strong: {report.strategyFallbackSummary.evidenceCoverage.strongCount}, Moderate: {report.strategyFallbackSummary.evidenceCoverage.moderateCount}, Weak: {report.strategyFallbackSummary.evidenceCoverage.weakCount}, Unverified: {report.strategyFallbackSummary.evidenceCoverage.unverifiedCount})
+                    </div>
+                  )}
+                  {report.strategyFallbackSummary.preservedFindings?.length > 0 && (
+                    <ul className="space-y-1 text-slate-300 list-disc list-inside">
+                      {report.strategyFallbackSummary.preservedFindings.map((pf) => (
+                        <li key={pf.eventId}>
+                          <span className="font-semibold text-white">{pf.title}</span>{' '}
+                          <span className="font-mono text-[10px] text-slate-400">[{pf.rating || pf.evidenceQuality} • {pf.eventId}]</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {report.strategyFallbackSummary.limitations?.length > 0 && (
+                    <div className="text-[11px] text-amber-200/80 border-t border-amber-500/20 pt-2 space-y-0.5">
+                      {report.strategyFallbackSummary.limitations.map((lim, i) => (
+                        <div key={i}>• {lim}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 text-xs text-slate-400 flex items-center space-x-2">
+                  <Compass className="w-4 h-4 text-slate-500 shrink-0" />
+                  <span>No LLM-synthesized recommendations available (ensure GROQ_API_KEY and persisted evidence are present).</span>
+                </div>
+              )
             ) : (
               <div className="space-y-2.5">
                 {report.strategicRecommendations.map((rec) => (

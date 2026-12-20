@@ -14,7 +14,7 @@ function resolveApiBase() {
 
 const API_BASE = resolveApiBase();
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
-const LONG_RUNNING_TIMEOUT_MS = 75_000;
+const LONG_RUNNING_TIMEOUT_MS = 95_000;
 
 // In-memory CSRF token issued by the server for the active HttpOnly session (never an admin secret)
 let inMemoryCsrfToken = '';

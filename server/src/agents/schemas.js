@@ -554,6 +554,7 @@ export function buildAgentExecutionResult({
   researchRunId = null,
   durationMs = 0,
   attemptCount = 1,
+  fallbackUsed = false,
   supportingEventIds = [],
   supportingSourceIds = [],
   evidenceReferences = [],
@@ -564,6 +565,9 @@ export function buildAgentExecutionResult({
   providerDiagnostics = null
 }) {
   const safeStatus = ALLOWED_AGENT_STATUSES.includes(status) ? status : 'failed';
+  const normalizedAttemptCount = Number.isFinite(Number(attemptCount)) && Number(attemptCount) >= 1
+    ? Math.round(Number(attemptCount))
+    : 1;
   return deepFreeze({
     agentName: cleanStr(agentName, 80),
     status: safeStatus,
@@ -571,7 +575,10 @@ export function buildAgentExecutionResult({
     analysisRunId: cleanStr(analysisRunId, 100),
     researchRunId: researchRunId ? cleanStr(researchRunId, 100) : null,
     durationMs: Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0 ? Math.round(Number(durationMs)) : 0,
-    attemptCount: Number.isFinite(Number(attemptCount)) && Number(attemptCount) >= 1 ? Math.round(Number(attemptCount)) : 1,
+    attemptCount: normalizedAttemptCount,
+    retryCount: Math.max(0, normalizedAttemptCount - 1),
+    retried: normalizedAttemptCount > 1,
+    fallbackUsed: Boolean(fallbackUsed),
     supportingEventIds: Array.from(new Set(supportingEventIds.filter(Boolean))),
     supportingSourceIds: Array.from(new Set(supportingSourceIds.filter(Boolean))),
     evidenceReferences: Array.isArray(evidenceReferences) ? evidenceReferences : [],

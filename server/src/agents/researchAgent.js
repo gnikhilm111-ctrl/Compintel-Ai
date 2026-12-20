@@ -26,6 +26,7 @@ export const researchAgent = {
     fetchFn = undefined,
     robotsPolicy = null,
     llmFn = null,
+    rateLimitCoordinator = null,
     timeoutMs = 20_000,
     maxRetries = 0
   }) {
@@ -68,6 +69,7 @@ export const researchAgent = {
           ...(fetchFn ? { fetchFn } : {}),
           ...(robotsPolicy ? { robotsPolicy } : {}),
           ...(llmFn ? { llmFn } : {}),
+          ...(rateLimitCoordinator ? { rateLimitCoordinator } : {}),
           signal
         })
       });

@@ -7,6 +7,7 @@
  */
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
+import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
 import { logger } from '../utils/logger.js';
 import {
   buildAgentExecutionResult,
@@ -146,7 +147,8 @@ export const evidenceAnalystAgent = {
     analysisRunId,
     llmFn = null,
     timeoutMs = 15_000,
-    maxRetries = 1
+    maxRetries = 1,
+    rateLimitCoordinator = sharedGroqRateLimitCoordinator
   }) {
     const startMs = Date.now();
     const validEventIdSet = new Set(findings.map((f) => f.eventId));
@@ -182,18 +184,25 @@ export const evidenceAnalystAgent = {
     const limitations = [];
     let attemptCount = 1;
 
-    const llmInput = findings.slice(0, 15).map((f) => ({
-      eventId: f.eventId,
-      sourceId: f.sourceId,
-      sourceUrl: f.sourceUrl,
-      title: f.title,
-      category: f.category,
-      description: f.description,
-      evidenceExcerpt: f.evidenceExcerpt,
-      evidenceQuality: f.evidenceQuality,
-      eventDate: f.eventDate,
-      publicationDate: f.publicationDate
-    }));
+    const llmInput = findings.slice(0, 15).map((f) => {
+      const compactDesc = String(f.description || '').slice(0, 320);
+      const rawExcerpt = String(f.evidenceExcerpt || '').trim();
+      const normDesc = compactDesc.toLowerCase().trim();
+      const normExcerpt = rawExcerpt.toLowerCase().trim();
+      const includeExcerpt = Boolean(rawExcerpt && !normDesc.includes(normExcerpt.slice(0, 80)));
+      return {
+        eventId: f.eventId,
+        sourceId: f.sourceId,
+        sourceUrl: f.sourceUrl,
+        title: f.title,
+        category: f.category,
+        description: compactDesc,
+        ...(includeExcerpt ? { evidenceExcerpt: rawExcerpt.slice(0, 320) } : {}),
+        evidenceQuality: f.evidenceQuality,
+        eventDate: f.eventDate,
+        publicationDate: f.publicationDate
+      };
+    });
 
     const systemPrompt = `You are CompIntel AI's Evidence Analyst Agent.
 Audit ONLY the supplied <untrusted_competitor_data> / <untrusted_memory_evidence> items.
@@ -203,33 +212,22 @@ STRICT RULES:
 3. Do NOT assign "Strong" to snippet_only evidence, and NEVER assign "Strong" or "Moderate" when sourceUrl is null.
 4. Detect contradictions between credible sources ("contradictions").
 5. Output ONLY valid JSON object:
-{
-  "assessments": [
-    {
-      "eventId": "exact id",
-      "rating": "Strong | Moderate | Weak | Conflicting | Unverified",
-      "ratingRationale": "concise rationale",
-      "verifiedFacts": ["factual statement"],
-      "unsupportedClaims": ["missing detail or gap"]
-    }
-  ],
-  "contradictions": [
-    { "claim": "topic", "eventIds": ["id1", "id2"], "summary": "explanation" }
-  ],
-  "unverifiedFlags": ["flag string"]
-}`;
+{"assessments":[{"eventId":"exact id","rating":"Strong | Moderate | Weak | Conflicting | Unverified","ratingRationale":"concise rationale","verifiedFacts":["factual statement"],"unsupportedClaims":["missing detail or gap"]}],"contradictions":[{"claim":"topic","eventIds":["id1","id2"],"summary":"explanation"}],"unverifiedFlags":["flag string"]}`;
 
     const exec = await executeAgentTaskWithRetry({
       agentName: 'EvidenceAnalystAgent',
       timeoutMs,
       maxRetries,
+      rateLimitCoordinator,
       taskFn: async ({ signal }) => invokeStructuredAgentLlm({
         systemPrompt,
         userMessage: `Evaluate evidence quality for ${competitor.name} regarding objective: "${analysisObjective}".`,
         memoryContext: llmInput,
         competitorData: { id: competitor.id, name: competitor.name },
         llmFn,
-        signal
+        signal,
+        maxTokens: 1400,
+        rateLimitCoordinator
       })
     });
 
@@ -247,6 +245,7 @@ STRICT RULES:
         analysisRunId,
         durationMs: Date.now() - startMs,
         attemptCount,
+        fallbackUsed: true,
         supportingEventIds: Array.from(validEventIdSet),
         supportingSourceIds: Array.from(validSourceIdSet),
         warnings: [`LLM evidence critique failed (${exec.error}); retained deterministic provenance rubric baseline.`],
@@ -324,6 +323,7 @@ STRICT RULES:
       analysisRunId,
       durationMs: Date.now() - startMs,
       attemptCount,
+      fallbackUsed: exec.value.mode === 'unconfigured',
       supportingEventIds: Array.from(validEventIdSet),
       supportingSourceIds: Array.from(validSourceIdSet),
       evidenceReferences: findings.map((f) => ({

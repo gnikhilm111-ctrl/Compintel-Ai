@@ -22,6 +22,7 @@ import {
 } from '../services/intelligencePrioritizationService.js';
 import { alertEngineService } from '../services/alertEngineService.js';
 import { strategicGapAnalysisService } from '../services/strategicGapAnalysisService.js';
+import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
 import { logger } from '../utils/logger.js';
 import {
   validateIntelligenceAnalysisRequest,
@@ -182,8 +183,10 @@ export const intelligenceOrchestrator = {
         researchRepository.listRunsByCompetitor(competitor.id, 5)
       ]);
 
+      const rateLimitCoordinator = options.rateLimitCoordinator || sharedGroqRateLimitCoordinator;
       const researchTimeoutMs = options.researchTimeoutMs ?? parseBoundedBudgetMs(process.env.RESEARCH_AGENT_TIMEOUT_MS, 60_000, 5_000, 120_000);
-      const agentTimeoutMs = options.agentTimeoutMs ?? parseBoundedBudgetMs(process.env.AGENT_TASK_TIMEOUT_MS, 30_000, 3_000, 60_000);
+      const agentTimeoutMs = options.agentTimeoutMs ?? parseBoundedBudgetMs(process.env.AGENT_TASK_TIMEOUT_MS, 45_000, 3_000, 90_000);
+      const agentMaxRetries = options.agentMaxRetries ?? parseBoundedBudgetMs(process.env.AGENT_MAX_RETRIES, 2, 0, 4);
 
       const [researchResult, hindsightRes] = await Promise.all([
         agents.research.execute({
@@ -198,6 +201,7 @@ export const intelligenceOrchestrator = {
           fetchFn: options.fetchFn,
           robotsPolicy: options.robotsPolicy || null,
           llmFn: options.researchLlmFn || options.llmFn || null,
+          rateLimitCoordinator,
           timeoutMs: researchTimeoutMs,
           maxRetries: options.researchMaxRetries ?? 0
         }),
@@ -218,8 +222,9 @@ export const intelligenceOrchestrator = {
         analysisObjective,
         analysisRunId: runRecord.id,
         llmFn: options.evidenceLlmFn || options.llmFn || null,
+        rateLimitCoordinator,
         timeoutMs: agentTimeoutMs,
-        maxRetries: options.agentMaxRetries ?? 1
+        maxRetries: agentMaxRetries
       });
       await persistExec(2, evidenceResult);
 
@@ -256,8 +261,9 @@ export const intelligenceOrchestrator = {
           analysisObjective,
           analysisRunId: runRecord.id,
           llmFn: options.marketLlmFn || options.llmFn || null,
+          rateLimitCoordinator,
           timeoutMs: agentTimeoutMs,
-          maxRetries: options.agentMaxRetries ?? 1
+          maxRetries: agentMaxRetries
         });
         await persistExec(3, marketResult);
 
@@ -269,8 +275,9 @@ export const intelligenceOrchestrator = {
           analysisObjective,
           analysisRunId: runRecord.id,
           llmFn: options.strategyLlmFn || options.llmFn || null,
+          rateLimitCoordinator,
           timeoutMs: agentTimeoutMs,
-          maxRetries: options.agentMaxRetries ?? 1
+          maxRetries: agentMaxRetries
         });
         await persistExec(4, strategyResult);
       }
@@ -388,7 +395,8 @@ export const intelligenceOrchestrator = {
             subjectCompetitorId: competitor.id,
             comparedCompetitorIds,
             analysisRunId: runRecord.id,
-            llmFn: options.gapLlmFn || options.llmFn || null
+            llmFn: options.gapLlmFn || options.llmFn || null,
+            rateLimitCoordinator
           });
         } catch (gapErr) {
           warnings.push(`Comparative gap analysis skipped: ${gapErr?.message}`);
@@ -452,6 +460,12 @@ export const intelligenceOrchestrator = {
           status: a.status,
           durationMs: a.durationMs,
           attemptCount: a.attemptCount,
+          retryCount: a.retryCount ?? Math.max(0, (a.attemptCount || 1) - 1),
+          retried: Boolean(a.retried || (a.attemptCount || 1) > 1),
+          fallbackUsed: Boolean(a.fallbackUsed || a.output?.isFallback || a.output?.fallbackSummary),
+          waitDurationMs: a.providerDiagnostics?.waitDurationMs ?? a.providerDiagnostics?.actualRetryDelayMs ?? 0,
+          httpStatus: a.providerDiagnostics?.httpStatus ?? null,
+          errorCategory: a.providerDiagnostics?.errorCategory ?? null,
           warnings: a.warnings,
           error: a.error,
           ...(a.providerDiagnostics ? { providerDiagnostics: a.providerDiagnostics } : {})
@@ -472,6 +486,7 @@ export const intelligenceOrchestrator = {
         threats: scoredThreats,
         predictiveSignals: marketOut.predictiveSignals || [],
         strategicRecommendations: scoredRecommendations,
+        strategyFallbackSummary: strategyResult.output?.fallbackSummary || null,
         gapAnalysis,
         prioritizedFeed,
         alertsGeneratedCount: alertsGenerated.length,

@@ -7,6 +7,7 @@ import { intelligenceOrchestrator } from '../src/agents/intelligenceOrchestrator
 import { strategicRepository } from '../src/repositories/strategicRepository.js';
 import { executeAgentTaskWithRetry } from '../src/agents/agentExecutionHelper.js';
 import { llmService, getGroqClient } from '../src/services/llmService.js';
+import { resetSharedGroqRateLimitCoordinator } from '../src/services/groqRateLimitCoordinator.js';
 import { liveResearchService } from '../src/services/liveResearchService.js';
 import { safeFetchExternalUrl } from '../src/services/safeFetchService.js';
 import { installMockPrisma, uninstallMockPrisma } from './helpers/mockPrisma.js';
@@ -63,6 +64,7 @@ describe('Phase 7.1 Critical Production Remediation Tests', () => {
   });
 
   beforeEach(() => {
+    resetSharedGroqRateLimitCoordinator();
     process.env.NODE_ENV = 'test';
     process.env.DISABLE_RATE_LIMIT = 'true';
     process.env.ADMIN_API_KEY = 'phase71-remediation-secret-key-012345';

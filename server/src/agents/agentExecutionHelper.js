@@ -11,7 +11,8 @@
  *   though downstream loops and HTTP requests check `signal.aborted` and abort immediately.
  */
 
-import { llmService, isGroqConfigured } from '../services/llmService.js';
+import { llmService, isGroqConfigured, getConfiguredGroqModel } from '../services/llmService.js';
+import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
 
 export class AgentTimeoutError extends Error {
   constructor(agentName, timeoutMs) {
@@ -145,7 +146,9 @@ export async function executeAgentTaskWithRetry({
   taskFn,
   timeoutMs = 15_000,
   maxRetries = 1,
-  signal = null
+  signal = null,
+  rateLimitCoordinator = null,
+  quotaKey = null
 }) {
   const startAll = Date.now();
   const overallBudgetMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -153,11 +156,14 @@ export async function executeAgentTaskWithRetry({
     : 15_000;
   const deadlineAt = startAll + overallBudgetMs;
   const minRetryExecutionBufferMs = Math.max(500, Math.min(2_000, Math.round(overallBudgetMs * 0.1)));
-  const maxAttempts = Math.max(1, Math.min(3, 1 + Number(maxRetries || 0)));
+  const maxAttempts = Math.max(1, Math.min(5, 1 + Number(maxRetries || 0)));
+  const effectiveQuotaKey = quotaKey || rateLimitCoordinator?.resolveQuotaKey(getConfiguredGroqModel()) || 'groq:shared';
   let attempt = 0;
   let lastError = null;
   let timedOut = false;
   let lastDiagnostics = null;
+  let preAttemptCooldownWaitMs = 0;
+  let llmInternalWaitMs = 0;
   const attemptHistory = [];
 
   while (attempt < maxAttempts) {
@@ -171,25 +177,100 @@ export async function executeAgentTaskWithRetry({
       break;
     }
 
+    if (rateLimitCoordinator) {
+      const maxCooldownWaitMs = Math.max(0, remainingBeforeAttempt - minRetryExecutionBufferMs);
+      let preGate;
+      try {
+        preGate = await rateLimitCoordinator.waitIfInCooldown({
+          key: effectiveQuotaKey,
+          signal,
+          maxWaitMs: maxCooldownWaitMs,
+          markDispatch: false
+        });
+      } catch (waitErr) {
+        lastError = waitErr;
+        if (signal?.aborted) {
+          timedOut = timedOut || signal?.reason?.code === 'AGENT_TIMEOUT';
+        }
+        break;
+      }
+
+      preAttemptCooldownWaitMs += preGate.waitedMs || 0;
+      if (!preGate.allowed) {
+        const skippedDiag = {
+          provider: 'Groq SDK',
+          model: getConfiguredGroqModel(),
+          httpStatus: 429,
+          errorCategory: 'rate_limit',
+          retryable: true,
+          cooldownSkipped: true,
+          attemptNumber: Math.max(1, attempt),
+          retryCount: Math.max(0, attempt - 1),
+          requestDuration: 0,
+          requestedRetryDelayMs: preGate.requiredWaitMs,
+          actualRetryDelayMs: attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0),
+          waitDurationMs: attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0) + preAttemptCooldownWaitMs + llmInternalWaitMs,
+          cooldownWaitedMs: preAttemptCooldownWaitMs,
+          retryDelayMs: null,
+          retryStoppedReason: preGate.reason || 'cooldown_exceeds_remaining_budget',
+          finishReason: null,
+          tokenUsage: null,
+          attemptHistory: [
+            ...attemptHistory,
+            {
+              attemptNumber: attempt + 1,
+              skippedBeforeDispatch: true,
+              httpStatus: 429,
+              errorCategory: 'rate_limit',
+              retryable: true,
+              requestDuration: 0,
+              requestedRetryDelayMs: preGate.requiredWaitMs,
+              actualRetryDelayMs: 0,
+              retryDelayMs: null,
+              retryStoppedReason: preGate.reason || 'cooldown_exceeds_remaining_budget'
+            }
+          ]
+        };
+        lastDiagnostics = skippedDiag;
+        lastError = new AgentProviderError(
+          `Shared Groq rate-limit cooldown (${preGate.requiredWaitMs}ms) exceeds remaining ${agentName} budget.`,
+          skippedDiag
+        );
+        break;
+      }
+    }
+
     attempt += 1;
     const attemptStartedAt = Date.now();
     try {
       const value = await runWithTimeout(
         ({ signal: attemptSignal }) => taskFn({ attempt, signal: attemptSignal, remainingMs: Math.max(250, deadlineAt - Date.now()) }),
-        Math.max(50, remainingBeforeAttempt),
+        Math.max(50, deadlineAt - Date.now()),
         agentName,
         signal
       );
       const attemptDuration = Date.now() - attemptStartedAt;
+      if (typeof value?.diagnostics?.waitDurationMs === 'number' && value.diagnostics.waitDurationMs > 0) {
+        llmInternalWaitMs += value.diagnostics.waitDurationMs;
+      }
       const priorRequestedDelay = [...attemptHistory].reverse().find((a) => a.requestedRetryDelayMs != null)?.requestedRetryDelayMs ?? null;
+      const priorErrorAttempt = [...attemptHistory].reverse().find((a) => a.errorCategory != null) || null;
       const totalActualDelay = attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0);
+      const totalWaitDurationMs = totalActualDelay + preAttemptCooldownWaitMs + llmInternalWaitMs;
       const successDiag = value?.diagnostics
         ? {
             ...value.diagnostics,
             attemptNumber: attempt,
+            retryCount: Math.max(0, attempt - 1),
+            retried: attempt > 1,
+            recoveredAfterRetry: attempt > 1,
+            lastErrorHttpStatus: priorErrorAttempt?.httpStatus ?? null,
+            lastErrorCategory: priorErrorAttempt?.errorCategory ?? null,
             requestDuration: value.diagnostics.requestDuration ?? attemptDuration,
             requestedRetryDelayMs: priorRequestedDelay,
             actualRetryDelayMs: totalActualDelay,
+            waitDurationMs: totalWaitDurationMs,
+            cooldownWaitedMs: preAttemptCooldownWaitMs + llmInternalWaitMs,
             retryDelayMs: attemptHistory.length > 0 ? attemptHistory[attemptHistory.length - 1].retryDelayMs : null,
             retryStoppedReason: null,
             attemptHistory: [
@@ -243,16 +324,36 @@ export async function executeAgentTaskWithRetry({
         tokenUsage: null
       };
 
+      if (typeof baseDiag.waitDurationMs === 'number' && baseDiag.waitDurationMs > 0) {
+        llmInternalWaitMs += baseDiag.waitDurationMs;
+      }
+
       const requestedRetryDelayMs =
         typeof baseDiag.retryAfterMs === 'number' && Number.isFinite(baseDiag.retryAfterMs) && baseDiag.retryAfterMs > 0
           ? Math.round(baseDiag.retryAfterMs)
           : null;
+
+      if (
+        rateLimitCoordinator &&
+        !baseDiag.cooldownSkipped &&
+        (baseDiag.httpStatus === 429 || baseDiag.errorCategory === 'rate_limit') &&
+        baseDiag.errorCategory !== 'quota_exhausted'
+      ) {
+        rateLimitCoordinator.recordRateLimitHit({
+          key: effectiveQuotaKey,
+          retryAfterMs: requestedRetryDelayMs,
+          httpStatus: baseDiag.httpStatus ?? 429,
+          errorCategory: 'rate_limit',
+          reason: 'agent_429_rate_limit'
+        });
+      }
 
       let scheduledRetryDelayMs = null;
       let stopReason = null;
       const willConsiderRetry =
         attempt < maxAttempts &&
         !isAbortOrTimeout &&
+        !baseDiag.cooldownSkipped &&
         err?.nonRetryable !== true &&
         baseDiag.retryable !== false;
 
@@ -266,6 +367,8 @@ export async function executeAgentTaskWithRetry({
             ? 'retry_after_exceeds_remaining_budget'
             : 'insufficient_remaining_budget';
         }
+      } else if (baseDiag.cooldownSkipped) {
+        stopReason = baseDiag.retryStoppedReason || 'cooldown_exceeds_remaining_budget';
       } else if (isAbortOrTimeout) {
         stopReason = 'timeout_or_abort';
       } else if (err?.nonRetryable === true || baseDiag.retryable === false) {
@@ -299,8 +402,13 @@ export async function executeAgentTaskWithRetry({
 
       lastDiagnostics = {
         ...entry,
+        retryCount: Math.max(0, attempt - 1),
+        retried: attempt > 1,
+        recoveredAfterRetry: false,
         requestedRetryDelayMs: requestedRetryDelayMs ?? priorRequestedDelay,
         actualRetryDelayMs: totalActualDelaySoFar,
+        waitDurationMs: totalActualDelaySoFar + preAttemptCooldownWaitMs + llmInternalWaitMs,
+        cooldownWaitedMs: preAttemptCooldownWaitMs + llmInternalWaitMs,
         retryDelayMs: scheduledRetryDelayMs ?? priorScheduledDelay,
         retryStoppedReason: stopReason,
         attemptHistory: [...attemptHistory]
@@ -316,7 +424,9 @@ export async function executeAgentTaskWithRetry({
         await waitAbortable(scheduledRetryDelayMs, signal);
         const waitedMs = Date.now() - waitStartedAt;
         entry.actualRetryDelayMs = waitedMs;
-        lastDiagnostics.actualRetryDelayMs = attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0);
+        const updatedActualDelay = attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0);
+        lastDiagnostics.actualRetryDelayMs = updatedActualDelay;
+        lastDiagnostics.waitDurationMs = updatedActualDelay + preAttemptCooldownWaitMs + llmInternalWaitMs;
         lastDiagnostics.attemptHistory = [...attemptHistory];
       } catch (waitErr) {
         const waitedMs = Date.now() - waitStartedAt;
@@ -326,7 +436,9 @@ export async function executeAgentTaskWithRetry({
         if (signal?.aborted) {
           timedOut = timedOut || signal?.reason?.code === 'AGENT_TIMEOUT';
         }
-        lastDiagnostics.actualRetryDelayMs = attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0);
+        const updatedActualDelay = attemptHistory.reduce((sum, a) => sum + (a.actualRetryDelayMs || 0), 0);
+        lastDiagnostics.actualRetryDelayMs = updatedActualDelay;
+        lastDiagnostics.waitDurationMs = updatedActualDelay + preAttemptCooldownWaitMs + llmInternalWaitMs;
         lastDiagnostics.retryStoppedReason = 'timeout_or_abort';
         lastDiagnostics.attemptHistory = [...attemptHistory];
         break;
@@ -337,7 +449,7 @@ export async function executeAgentTaskWithRetry({
   return {
     ok: false,
     value: null,
-    attemptCount: attempt,
+    attemptCount: Math.max(1, attempt),
     durationMs: Date.now() - startAll,
     timedOut,
     error: lastError?.message || `${agentName} execution failed.`,
@@ -391,7 +503,10 @@ export async function invokeStructuredAgentLlm({
   competitorData = null,
   llmFn = null,
   signal = null,
-  responseFormat = { type: 'json_object' }
+  maxTokens = 2200,
+  responseFormat = { type: 'json_object' },
+  rateLimitCoordinator = sharedGroqRateLimitCoordinator,
+  quotaKey = null
 }) {
   if (signal?.aborted) {
     const abortErr = new Error('Agent LLM invocation aborted.');
@@ -418,9 +533,11 @@ export async function invokeStructuredAgentLlm({
     memoryContext,
     competitorData,
     enableTools: false,
-    maxTokens: 3000,
+    maxTokens,
     ...(responseFormat ? { responseFormat } : {}),
-    ...(signal ? { signal } : {})
+    ...(signal ? { signal } : {}),
+    ...(typeof llmFn !== 'function' && rateLimitCoordinator ? { rateLimitCoordinator } : {}),
+    ...(typeof llmFn !== 'function' && quotaKey ? { quotaKey } : {})
   });
   const callDurationMs = Date.now() - startedAt;
 
@@ -441,6 +558,9 @@ export async function invokeStructuredAgentLlm({
       errorCategory: errDetails?.errorCategory || 'provider_fallback',
       retryable: errDetails ? Boolean(errDetails.retryable) : true,
       retryAfterMs: errDetails?.retryAfterMs ?? null,
+      waitDurationMs: errDetails?.waitDurationMs ?? 0,
+      cooldownSkipped: Boolean(errDetails?.cooldownSkipped),
+      retryStoppedReason: errDetails?.retryStoppedReason ?? null,
       requestDuration: errDetails?.requestDurationMs ?? callDurationMs,
       finishReason: errDetails?.finishReason ?? res?.finishReason ?? null,
       tokenUsage: sanitizeTokenUsage(errDetails?.tokenUsage || res?.usage)
@@ -463,6 +583,7 @@ export async function invokeStructuredAgentLlm({
         errorCategory: 'malformed_json',
         retryable: true,
         retryAfterMs: null,
+        waitDurationMs: res?.waitDurationMs ?? 0,
         requestDuration: res?.requestDurationMs ?? callDurationMs,
         finishReason: res?.finishReason ?? null,
         tokenUsage: sanitizeTokenUsage(res?.usage)
@@ -482,6 +603,7 @@ export async function invokeStructuredAgentLlm({
       errorCategory: null,
       retryable: null,
       retryAfterMs: null,
+      waitDurationMs: res?.waitDurationMs ?? 0,
       requestDuration: res?.requestDurationMs ?? callDurationMs,
       finishReason: res?.finishReason ?? null,
       tokenUsage: sanitizeTokenUsage(res?.usage)

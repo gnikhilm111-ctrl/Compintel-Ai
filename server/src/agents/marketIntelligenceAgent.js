@@ -8,6 +8,7 @@
  */
 
 import { executeAgentTaskWithRetry, invokeStructuredAgentLlm } from './agentExecutionHelper.js';
+import { sharedGroqRateLimitCoordinator } from '../services/groqRateLimitCoordinator.js';
 import { logger } from '../utils/logger.js';
 import { buildAgentExecutionResult, validateMarketIntelligenceOutput } from './schemas.js';
 
@@ -170,7 +171,8 @@ export const marketIntelligenceAgent = {
     analysisRunId,
     llmFn = null,
     timeoutMs = 15_000,
-    maxRetries = 1
+    maxRetries = 1,
+    rateLimitCoordinator = sharedGroqRateLimitCoordinator
   }) {
     const startMs = Date.now();
     const validEventIdSet = new Set(findings.map((f) => f.eventId));
@@ -230,12 +232,14 @@ export const marketIntelligenceAgent = {
       (evidenceAssessment?.assessments || []).map((a) => [a.eventId, a.rating])
     );
 
+    const normalizeKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
     const evidenceSummary = findings.slice(0, 12).map((f) => ({
       eventId: f.eventId,
       sourceId: f.sourceId,
       category: f.category,
       title: f.title,
-      description: String(f.description || '').slice(0, 260),
+      description: String(f.description || '').slice(0, 220),
       eventDate: f.eventDate,
       publicationDate: f.publicationDate,
       evidenceQuality: f.evidenceQuality,
@@ -243,15 +247,24 @@ export const marketIntelligenceAgent = {
     }));
 
     // Avoid sending duplicate Hindsight copies of the exact same events already in evidenceSummary
-    const seenEventTitles = new Set(evidenceSummary.map((e) => String(e.title || '').toLowerCase().trim()));
+    const seenEventTitles = new Set(evidenceSummary.map((e) => normalizeKey(e.title)).filter(Boolean));
+    const seenSourceUrls = new Set(findings.map((f) => String(f.sourceUrl || '').trim().toLowerCase()).filter(Boolean));
     const isolatedMemories = Array.isArray(hindsightContext)
       ? hindsightContext
           .filter((m) => m && String(m.competitorId || '').toLowerCase() === competitor.id.toLowerCase())
           .filter((m) => {
-            const titleKey = String(m.title || '').toLowerCase().trim();
+            const titleKey = normalizeKey(m.title);
+            const urlKey = String(m.sourceUrl || m.source || '').trim().toLowerCase();
+            if (urlKey && seenSourceUrls.has(urlKey)) return false;
             return !titleKey || !seenEventTitles.has(titleKey);
           })
-          .slice(0, 4)
+          .slice(0, 3)
+          .map((m) => ({
+            title: String(m.title || '').slice(0, 160),
+            category: m.category || null,
+            date: m.date || null,
+            summary: String(m.summary || m.description || '').slice(0, 180)
+          }))
       : [];
 
     const systemPrompt = `You are CompIntel AI's Market Intelligence Agent.
@@ -264,92 +277,13 @@ STRICT RULES:
 5. For opportunities: classify as "observed_gap" or "hypothesis"; include assumptions, limitations, and nextSteps.
 6. For predictiveSignals: label strength as "Early signal" | "Emerging pattern" | "Strong recurring pattern" | "Insufficient evidence"; include alternativeExplanations and monitoringActions.
 7. Output ONLY valid JSON:
-{
-  "movements": [
-    {
-      "category": "Pricing | Product | Partnership | M&A | Expansion | Hiring | Technology | Marketing | Customer Expansion | Restructuring",
-      "description": "...",
-      "previousState": "prior known state or Insufficient historical baseline",
-      "newState": "newly observed state",
-      "occurrenceDate": "YYYY-MM-DD or null",
-      "isNewlyDiscoveredOnly": false,
-      "strategicSignificance": "High | Medium | Low",
-      "whyItMatters": "...",
-      "supportingEventIds": ["exact eventId"],
-      "supportingSourceIds": ["exact sourceId"]
-    }
-  ],
-  "trends": [
-    {
-      "title": "Trend title",
-      "patternType": "product | pricing | partnership | expansion | technology | positioning | hiring | general",
-      "observationStatus": "observed_trend | speculative_interpretation",
-      "description": "...",
-      "supportingEventIds": ["exact eventId"],
-      "supportingSourceIds": ["exact sourceId"],
-      "historicalComparison": "...",
-      "timeframe": "e.g. 2026 Q2-Q3 or null"
-    }
-  ],
-  "opportunities": [
-    {
-      "title": "...",
-      "description": "...",
-      "rationale": "...",
-      "category": "...",
-      "classification": "observed_gap | hypothesis",
-      "targetSegment": "...",
-      "potentialValue": "...",
-      "feasibility": "Low | Medium | High",
-      "assumptions": ["..."],
-      "limitations": ["..."],
-      "nextSteps": ["..."],
-      "supportingEventIds": ["..."],
-      "supportingSourceIds": ["..."]
-    }
-  ],
-  "threats": [
-    {
-      "title": "...",
-      "description": "...",
-      "affectedTarget": "...",
-      "category": "...",
-      "signalClassification": "observed_threat | emerging_signal | speculative_risk",
-      "likelihood": "Low | Medium | High",
-      "potentialImpact": "Low | Medium | High | Critical",
-      "urgency": "Low | Medium | High | Immediate",
-      "severity": "CRITICAL | HIGH | MEDIUM | LOW",
-      "explanation": "...",
-      "monitoringActions": ["..."],
-      "responseOptions": ["..."],
-      "supportingEventIds": ["..."],
-      "supportingSourceIds": ["..."]
-    }
-  ],
-  "predictiveSignals": [
-    {
-      "title": "...",
-      "description": "...",
-      "signalStrength": "Early signal | Emerging pattern | Strong recurring pattern | Insufficient evidence",
-      "observedPattern": "...",
-      "futureImplication": "...",
-      "timeHorizon": "...",
-      "confidenceLevel": "Low | Medium | Insufficient",
-      "alternativeExplanations": ["..."],
-      "assumptions": ["..."],
-      "monitoringActions": ["..."],
-      "supportingEventIds": ["..."],
-      "supportingSourceIds": ["..."]
-    }
-  ],
-  "strategicFocusShifts": ["..."],
-  "limitations": ["..."]
-}`;
+{"movements":[{"category":"Pricing | Product | Partnership | M&A | Expansion | Hiring | Technology | Marketing | Customer Expansion | Restructuring","description":"...","previousState":"prior state or Insufficient historical baseline","newState":"newly observed state","occurrenceDate":"YYYY-MM-DD or null","isNewlyDiscoveredOnly":false,"strategicSignificance":"High | Medium | Low","whyItMatters":"...","supportingEventIds":["exact eventId"],"supportingSourceIds":["exact sourceId"]}],"trends":[{"title":"Trend title","patternType":"product | pricing | partnership | expansion | technology | positioning | hiring | general","observationStatus":"observed_trend | speculative_interpretation","description":"...","supportingEventIds":["exact eventId"],"supportingSourceIds":["exact sourceId"],"historicalComparison":"...","timeframe":"e.g. 2026 Q2-Q3 or null"}],"opportunities":[{"title":"...","description":"...","rationale":"...","category":"...","classification":"observed_gap | hypothesis","targetSegment":"...","potentialValue":"...","feasibility":"Low | Medium | High","assumptions":["..."],"limitations":["..."],"nextSteps":["..."],"supportingEventIds":["..."],"supportingSourceIds":["..."]}],"threats":[{"title":"...","description":"...","affectedTarget":"...","category":"...","signalClassification":"observed_threat | emerging_signal | speculative_risk","likelihood":"Low | Medium | High","potentialImpact":"Low | Medium | High | Critical","urgency":"Low | Medium | High | Immediate","severity":"CRITICAL | HIGH | MEDIUM | LOW","explanation":"...","monitoringActions":["..."],"responseOptions":["..."],"supportingEventIds":["..."],"supportingSourceIds":["..."]}],"predictiveSignals":[{"title":"...","description":"...","signalStrength":"Early signal | Emerging pattern | Strong recurring pattern | Insufficient evidence","observedPattern":"...","futureImplication":"...","timeHorizon":"...","confidenceLevel":"Low | Medium | Insufficient","alternativeExplanations":["..."],"assumptions":["..."],"monitoringActions":["..."],"supportingEventIds":["..."],"supportingSourceIds":["..."]}],"strategicFocusShifts":["..."],"limitations":["..."]}`;
 
     const exec = await executeAgentTaskWithRetry({
       agentName: 'MarketIntelligenceAgent',
       timeoutMs,
       maxRetries,
+      rateLimitCoordinator,
       taskFn: async ({ signal }) => invokeStructuredAgentLlm({
         systemPrompt,
         userMessage: `Analyze movements, threats, opportunities, trends, and predictive signals for ${competitor.name} for objective: "${analysisObjective}".`,
@@ -361,7 +295,9 @@ STRICT RULES:
           strategicFocus: competitor.strategicFocus || []
         },
         llmFn,
-        signal
+        signal,
+        maxTokens: 1800,
+        rateLimitCoordinator
       })
     });
 
@@ -424,6 +360,7 @@ STRICT RULES:
       analysisRunId,
       durationMs: Date.now() - startMs,
       attemptCount: exec.attemptCount,
+      fallbackUsed: exec.value.mode === 'unconfigured',
       supportingEventIds: usedEventIds,
       supportingSourceIds: usedSourceIds,
       warnings,
