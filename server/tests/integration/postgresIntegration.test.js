@@ -16,6 +16,7 @@ import { competitorRepository } from '../../src/repositories/competitorRepositor
 import { eventRepository } from '../../src/repositories/eventRepository.js';
 import { researchRepository } from '../../src/repositories/researchRepository.js';
 import { analysisRepository } from '../../src/repositories/analysisRepository.js';
+import { strategicRepository } from '../../src/repositories/strategicRepository.js';
 
 const testDbUrl = (process.env.TEST_DATABASE_URL || '').trim();
 const prodOrDevUrl = (process.env.DATABASE_URL || '').trim();
@@ -345,5 +346,51 @@ describe('Real PostgreSQL Integration Tests', { skip: !hasIsolatedTestDb }, () =
     assert.equal(finalized.agentExecutions.length, 2);
     assert.equal(finalized.agentExecutions[0].status, 'completed');
     assert.equal(finalized.agentExecutions[1].status, 'failed');
+  });
+
+  it('persists 25+ research sources and strategic artifacts cleanly in short-lived PostgreSQL batch transactions', async () => {
+    const comp = await competitorRepository.create({
+      name: 'Zeta Batch DB',
+      website: 'https://zeta-batch.example'
+    });
+    const run = await researchRepository.createRun({
+      competitorId: comp.id,
+      status: 'running',
+      provider: 'tavily'
+    });
+
+    const sources = Array.from({ length: 25 }, (_, i) => ({
+      url: `https://zeta-batch.example/news/item-${i + 1}?utm_source=test`,
+      title: `Zeta News ${i + 1}`,
+      publishedDate: '2026-08-01',
+      accessStatus: i % 2 === 0 ? 'fetched' : 'snippet_only',
+      provenanceMetadata: { snippetAvailable: true, snippet: `Snippet ${i + 1}` }
+    }));
+
+    const persistedSources = await researchRepository.persistDiscoveredSources({
+      competitorId: comp.id,
+      researchRunId: run.id,
+      sources
+    });
+    assert.equal(persistedSources.length, 25);
+
+    const analysisRun = await analysisRepository.createAnalysisRun({
+      competitorId: comp.id,
+      objective: 'Verify batched strategic persistence',
+      scope: 'full'
+    });
+
+    const strategic = await strategicRepository.saveStrategicArtifactsTx({
+      competitorId: comp.id,
+      analysisRunId: analysisRun.id,
+      movements: [
+        { category: 'Product', newState: 'Batch Engine v2', description: 'Released v2', whyItMatters: 'Speed', supportingEventIds: ['e1'], supportingSourceIds: [persistedSources[0].id] }
+      ],
+      threats: [
+        { title: 'Faster Onboarding', rationale: 'Lower setup time', supportingEventIds: ['e1'], supportingSourceIds: [persistedSources[0].id] }
+      ]
+    });
+    assert.equal(strategic.movements.length, 1);
+    assert.equal(strategic.threats.length, 1);
   });
 });
