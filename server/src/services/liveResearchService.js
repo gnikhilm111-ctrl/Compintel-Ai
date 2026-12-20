@@ -1331,14 +1331,37 @@ STRICT RULES:
 
     if (llmFellBackLocally) {
       stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
+      const errDetails = llmResult?.errorDetails || null;
+      const fallbackDiag = {
+        llmProvider: errDetails?.provider || llmResult?.provider || null,
+        llmModel: errDetails?.model || llmResult?.model || null,
+        httpStatus: errDetails?.httpStatus ?? null,
+        errorCategory: errDetails?.errorCategory || 'llm_unavailable',
+        retryable: typeof errDetails?.retryable === 'boolean' ? errDetails.retryable : null,
+        retryAfterMs: errDetails?.retryAfterMs ?? null,
+        llmFinishReason: errDetails?.finishReason ?? llmResult?.finishReason ?? null,
+        llmResponseChars: 0,
+        jsonModeRequested: true,
+        jsonModeUsed: null,
+        jsonModeFallbackUsed: false,
+        parserStrategy: 'upstream_fallback',
+        parserErrorCategory: errDetails?.errorCategory || 'llm_unavailable',
+        recoveredObjectCount: 0,
+        truncationDetected: false,
+        validatedEventCount: 0
+      };
       logger.warn(`[LiveResearch] Groq extraction returned local fallback instead of LLM output; aborting extraction cleanly.`, {
         competitorId: competitor.id,
-        provider: llmResult?.provider || null
+        provider: fallbackDiag.llmProvider,
+        model: fallbackDiag.llmModel,
+        httpStatus: fallbackDiag.httpStatus,
+        errorCategory: fallbackDiag.errorCategory
       });
       partialErrors.push({
         stage: 'extraction',
-        status: 'llm_unavailable',
-        error: 'Upstream LLM provider unavailable during event extraction.'
+        status: fallbackDiag.errorCategory,
+        ...(fallbackDiag.httpStatus ? { httpStatus: fallbackDiag.httpStatus } : {}),
+        error: errDetails?.safeMessage || 'Upstream LLM provider unavailable during event extraction.'
       });
       return await finalizeAndBuild({
         competitor,
@@ -1353,7 +1376,8 @@ STRICT RULES:
         sourcesFetched,
         pagesInaccessible,
         rawSignalsCount: usableSources.length,
-        partialErrors
+        partialErrors,
+        extractionDiagnostics: fallbackDiag
       });
     }
 
@@ -1439,6 +1463,33 @@ STRICT RULES:
       });
     }
     stageTimingsMs.groqExtractionMs = Date.now() - groqStageStartedAt;
+
+    if (rawExtracted.length > 0 && validatedEvents.length === 0) {
+      extractionDiagnostics.parserErrorCategory = 'all_candidates_rejected';
+      partialErrors.push({
+        stage: 'extraction',
+        status: 'all_candidates_rejected',
+        rejectedCount: rejectedInvalid.length,
+        error: `All ${rejectedInvalid.length} extracted candidate event(s) failed strict provenance/schema validation.`
+      });
+      return await finalizeAndBuild({
+        competitor,
+        status: 'extraction_failed',
+        provider: providerName,
+        message: `Retrieved ${uniqueSources.length} source(s) (${sourcesFetched} fetched, ${sourcesBlockedByRobots} robots-blocked), and parsed ${rawExtracted.length} candidate(s), but all failed provenance/schema validation.`,
+        queriesExecuted,
+        sourcesDiscovered: uniqueSources.length,
+        sourcesRejectedUnsafe,
+        sourcesBlockedByRobots,
+        pagesAttempted,
+        sourcesFetched,
+        pagesInaccessible,
+        rawSignalsCount: usableSources.length,
+        rejectedInvalidCount: rejectedInvalid.length,
+        partialErrors,
+        extractionDiagnostics
+      });
+    }
 
     // 5. Retrieve existing events from PostgreSQL for URL + semantic deduplication
     currentStage = 'event_persistence';

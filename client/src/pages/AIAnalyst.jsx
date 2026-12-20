@@ -12,6 +12,7 @@ export default function AIAnalyst() {
 
   const [mode, setMode] = useState('orchestrator'); // 'orchestrator' | 'chat'
   const [competitors, setCompetitors] = useState([]);
+  const [loadingCompetitors, setLoadingCompetitors] = useState(true);
   const [competitorFilter, setCompetitorFilter] = useState(initialComp);
 
   // Orchestrator state
@@ -41,6 +42,7 @@ export default function AIAnalyst() {
   const messagesEndRef = useRef(null);
 
   useEffect(() => {
+    setLoadingCompetitors(true);
     api.getCompetitors()
       .then((res) => {
         const list = Array.isArray(res?.data) ? res.data : [];
@@ -49,7 +51,8 @@ export default function AIAnalyst() {
           setCompetitorFilter(list[0].id);
         }
       })
-      .catch((err) => console.error('Failed to load competitors:', err));
+      .catch((err) => console.error('Failed to load competitors:', err))
+      .finally(() => setLoadingCompetitors(false));
   }, [initialComp]);
 
   useEffect(() => {
@@ -281,7 +284,11 @@ export default function AIAnalyst() {
         </div>
       </div>
 
-      {competitors.length === 0 && (
+      {loadingCompetitors ? (
+        <div className="glass-panel rounded-2xl p-8 text-center text-xs text-slate-400">
+          Loading tracked competitors...
+        </div>
+      ) : competitors.length === 0 ? (
         <div className="glass-panel rounded-2xl p-8 text-center space-y-3 text-xs text-slate-400">
           <p className="text-sm font-bold text-white">No competitors tracked yet.</p>
           <p>Add a competitor on the Dashboard before running multi-agent intelligence workflows.</p>
@@ -289,7 +296,7 @@ export default function AIAnalyst() {
             Go to Dashboard
           </Link>
         </div>
-      )}
+      ) : null}
 
       {mode === 'orchestrator' && selectedCompetitor && (
         <div className="space-y-4">

@@ -143,16 +143,15 @@ export async function runCompetitiveAnalysis(
 
   logger.info(`[CompetitiveIntelligenceAgent] Semantic deduplication complete: ${rawCandidateCount} candidates -> ${deduplicatedCandidateCount} canonical memories (${duplicatesRemovedCount} duplicate(s) removed).`);
 
-  // 4. Filter for target competitor(s) if specified
+  // 4. Filter strictly for target competitor(s) when specified (never leak other competitors' events)
   let filteredMemories = deduplicatedMemories;
   if (targetCompetitorIds.length > 0) {
-    const matched = deduplicatedMemories.filter((m) =>
+    filteredMemories = deduplicatedMemories.filter((m) =>
       targetCompetitorIds.some(cId => 
         (m.competitorId && m.competitorId.toLowerCase() === cId.toLowerCase()) ||
         (m.competitorName && m.competitorName.toLowerCase().includes(cId.toLowerCase()))
       )
     );
-    if (matched.length > 0) filteredMemories = matched;
   }
 
   // 5. Sort by relevance / keyword match / recency and select top 10 evidence items (MAX_EVIDENCE_COUNT = 10)

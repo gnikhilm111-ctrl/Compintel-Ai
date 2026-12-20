@@ -103,7 +103,7 @@ export default function Navbar() {
         </Link>
 
         {/* Navigation Links */}
-        <nav className="hidden md:flex items-center space-x-1 bg-slate-900/60 p-1 rounded-xl border border-slate-800">
+        <nav className="hidden lg:flex items-center space-x-1 bg-slate-900/60 p-1 rounded-xl border border-slate-800">
           {navItems.map((item) => {
             const Icon = item.icon;
             return (
@@ -165,7 +165,7 @@ export default function Navbar() {
       </div>
 
       {/* Mobile nav bar */}
-      <div className="md:hidden grid grid-cols-6 gap-0.5 px-1 py-2 bg-slate-950/90 border-t border-slate-900">
+      <div className="lg:hidden grid grid-cols-6 gap-0.5 px-1 py-2 bg-slate-950/90 border-t border-slate-900">
         {navItems.map((item) => {
           const Icon = item.icon;
           return (
